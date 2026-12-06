@@ -102,6 +102,8 @@ After=network.target cp-tunnel.service
 
 [Service]
 ExecStart=/usr/bin/python3 /usr/local/bin/cp-dash-proxy
+PrivateTmp=yes
+ProtectHome=yes
 Restart=on-failure
 RestartSec=3
 
@@ -142,6 +144,7 @@ server {
     add_header X-Frame-Options DENY always;
     add_header X-Content-Type-Options nosniff always;
     add_header Referrer-Policy no-referrer always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;" always;
 
     auth_basic "CP-Tunnel Dashboard";
     auth_basic_user_file /etc/nginx/.cp-dash.htpasswd;
@@ -229,12 +232,18 @@ case "$choice" in
         printf '[Service]\nEnvironment=GOMAXPROCS=4\n' > /etc/systemd/system/cp-tunnel.service.d/override.conf
         if [[ "$choice" == "3" && -f /etc/cp-tunnel/node.json ]]; then
             python3 - <<'PY'
-import json
+import json, os, tempfile
 p = "/etc/cp-tunnel/node.json"
-cfg = json.load(open(p))
+with open(p, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
 cfg["BackhaulMaxAgeSeconds"] = 120
-json.dump(cfg, open(p, "w"), indent=2)
+fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir="/etc/cp-tunnel")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+os.chmod(tmp, 0o640)
+os.replace(tmp, p)
 PY
+            chown root:cptunnel /etc/cp-tunnel/node.json
         fi
         systemctl daemon-reload
         systemctl restart cp-tunnel

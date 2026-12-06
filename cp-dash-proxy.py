@@ -163,10 +163,11 @@ pre{background:var(--pre-bg);border:1px solid var(--border);color:var(--pre-fg);
         <div>
           <label>فیلد پورت اصلی</label>
           <select id="chg-field" class="mono">
-            <option value="DownloadAddr">DownloadAddr</option>
-            <option value="BackhaulAddr">BackhaulAddr</option>
-            <option value="PublicAddr">PublicAddr</option>
-            <option value="ListenAddr">ListenAddr</option>
+            <option value="PublicListen">PublicListen</option>
+            <option value="BackListen">BackListen</option>
+            <option value="Download">Download</option>
+            <option value="Backhaul">Backhaul</option>
+            <option value="Upload">Upload</option>
           </select>
           <label>شماره پورت جدید</label>
           <input id="chg-port" class="mono" placeholder="مثلاً 35123">
@@ -321,6 +322,12 @@ async function loadPorts(){
     row.append(s, mkBtn('حذف', 'sm danger', () => delRoute(p)));
     box.appendChild(row);
   }
+  const sel = el('chg-field');
+  const keys = Object.keys(d.addrs || {});
+  if(keys.length){
+    sel.innerHTML = '';
+    keys.forEach(k => sel.add(new Option(k, k)));
+  }
   if(!box.children.length){
     const m = document.createElement('div'); m.className = 'muted'; m.textContent = 'مسیری ثبت نشده است';
     box.appendChild(m);
@@ -410,7 +417,11 @@ async function userJson(name){
 el('export').onsubmit = e => {
   e.preventDefault();
   if(!profile) return;
-  const s = profile.stream, t = s.tlsSettings, h = s.xhttpSettings;
+  const s = profile.stream || {}, t = s.tlsSettings || {}, h = s.xhttpSettings || {};
+  if(!h.extra || !h.extra.downloadSettings || !h.extra.downloadSettings.xhttpSettings){
+    toast('تنظیمات downloadSettings در پروفایل یافت نشد');
+    return;
+  }
   const extra = JSON.parse(JSON.stringify(h.extra));
   const path = el('path').value;
   extra.downloadSettings.xhttpSettings.path = path;
@@ -454,14 +465,21 @@ def atomic_write_json(path, data):
 
 
 def is_port_free(port):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind(("0.0.0.0", int(port)))
-        return True
-    except OSError:
-        return False
-    finally:
-        s.close()
+    port = int(port)
+    for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        try:
+            s = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        try:
+            if family == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            s.bind((addr, port))
+        except OSError:
+            return False
+        finally:
+            s.close()
+    return True
 
 
 def get_iran_status():
@@ -480,6 +498,7 @@ def get_iran_status():
                 "-p", str(cfg.get("port", 22)),
                 "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=accept-new",
+                "-o", "UserKnownHostsFile=/etc/cp-tunnel/iran_known_hosts",
                 "-o", "ConnectTimeout=4",
                 f"{cfg.get('user', 'antigravity')}@{cfg['host']}",
             ],
@@ -508,7 +527,7 @@ def get_xui_stats():
                     ports.append(int(target.rsplit(":", 1)[1]))
                 except ValueError:
                     pass
-        conn = sqlite3.connect("/etc/x-ui/x-ui.db")
+        conn = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True, timeout=2)
         if ports:
             q = f"SELECT SUM(up), SUM(down) FROM inbounds WHERE port IN ({','.join('?'*len(ports))})"
             row = conn.execute(q, ports).fetchone()
@@ -658,7 +677,7 @@ class DashProxyHandler(BaseHTTPRequestHandler):
             if route == "/api/port/change":
                 field = data.get("field", "")
                 port = str(data.get("port", ""))
-                if field not in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr", "PublicListen", "BackListen") or not valid_port(port):
+                if field not in ("PublicListen", "BackListen", "Upload", "Download", "Backhaul", "PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr") or not valid_port(port):
                     return self.send_json({"error": "Invalid field or port"}, 400)
                 if not is_port_free(port):
                     return self.send_json({"error": f"Port {port} is already in use"}, 409)

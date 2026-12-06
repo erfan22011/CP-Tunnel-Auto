@@ -92,7 +92,7 @@ else:
                         ports.append(int(target.rsplit(":", 1)[1]))
                     except ValueError:
                         pass
-            conn = sqlite3.connect("/etc/x-ui/x-ui.db")
+            conn = sqlite3.connect("file:/etc/x-ui/x-ui.db?mode=ro", uri=True, timeout=2)
             if ports:
                 q = f"SELECT SUM(up), SUM(down) FROM inbounds WHERE port IN ({','.join('?'*len(ports))})"
                 row = conn.execute(q, ports).fetchone()
@@ -111,7 +111,7 @@ print(f"Errors         : upstream={d.get('upstream_errors', 0)}, busy_reject={d.
 
 if cfg:
     print("\n--- Tunneled Ports & Routes ---")
-    for key in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr", "DashboardAddr"):
+    for key in ("PublicListen", "BackListen", "Upload", "Download", "Backhaul", "PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr", "DashboardAddr"):
         if cfg.get(key):
             print(f"  {key:14}: {cfg[key]}")
     if routes:
@@ -241,7 +241,7 @@ PY
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     cfg = json.load(f)
-for k in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr"):
+for k in ("PublicListen", "BackListen", "Upload", "Download", "Backhaul", "PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr"):
     if cfg.get(k):
         print(f"  {k}: {cfg[k]}")
 PY
@@ -255,14 +255,20 @@ PY
             python3 - "$NODE_JSON" "$field" "$newport" <<'PY'
 import json, os, socket, subprocess, sys, tempfile
 p, field, newport = sys.argv[1], sys.argv[2], int(sys.argv[3])
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-try:
-    s.bind(("0.0.0.0", newport))
-except OSError:
-    print(f"Port {newport} is already in use!")
-    sys.exit(1)
-finally:
-    s.close()
+for family, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+    try:
+        s = socket.socket(family, socket.SOCK_STREAM)
+    except OSError:
+        continue
+    try:
+        if family == socket.AF_INET6:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.bind((addr, newport))
+    except OSError:
+        print(f"Port {newport} is already in use!")
+        sys.exit(1)
+    finally:
+        s.close()
 
 with open(p, "r", encoding="utf-8") as f:
     old_cfg = json.load(f)

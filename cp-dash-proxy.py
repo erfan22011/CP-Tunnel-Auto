@@ -17,7 +17,7 @@ import urllib.request
 UPSTREAM = "http://127.0.0.1:19080"
 CONFIG_PATH = "/etc/cp-tunnel/iran_monitor.json"
 LISTEN_HOST = "127.0.0.1"
-LISTEN_PORT = 19081
+LISTEN_PORT = 19088
 
 _iran_cache = {"ts": 0.0, "data": None}
 

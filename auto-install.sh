@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CP-Tunnel Automated Installer & Manager Setup
-# Wraps verified CP-Tunnel v1.0.2 binaries + Ubuntu 22.04 systemd fix + certbot + cp-mgr
+# CP-Tunnel Automated Installer & Manager Setup (Self-Hosted)
+# Repository: https://github.com/erfan22011/CP-Tunnel-Auto
 
-REPO_UPSTREAM="erfan22011/CP-Tunnel-Auto"
+REPO_SELF="erfan22011/CP-Tunnel-Auto"
 VERSION="v1.0.2"
 FINGERPRINT="3cc3ca28c9931e499ceb2d5f4a8166a7203e96d7d14431c8377823d57f3bfa10"
-MGR_RAW_URL="https://raw.githubusercontent.com/erfan22011/CP-Tunnel-Auto/main/cp-manager.sh"
+RAW_BASE="https://raw.githubusercontent.com/$REPO_SELF/main"
 
 [[ $(id -u) -eq 0 ]] || { echo "Please run as root (sudo bash auto-install.sh)"; exit 1; }
 
@@ -17,7 +17,7 @@ install_mgr() {
     if [[ -f "$script_dir/cp-manager.sh" ]]; then
         install -m 0755 "$script_dir/cp-manager.sh" /usr/local/bin/cp-mgr
     else
-        curl -fsSL "$MGR_RAW_URL" -o /usr/local/bin/cp-mgr
+        curl -fsSL "$RAW_BASE/cp-manager.sh" -o /usr/local/bin/cp-mgr
         chmod 0755 /usr/local/bin/cp-mgr
     fi
     echo "Installed management tool: run 'sudo cp-mgr' anytime."
@@ -34,7 +34,7 @@ download_verified_release() {
         command -v "$tool" >/dev/null || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$tool"; }
     done
     tmp=$(mktemp -d)
-    base="https://github.com/$REPO_UPSTREAM/releases/download/$VERSION"
+    base="https://github.com/$REPO_SELF/releases/download/$VERSION"
     asset="cp-tunnel-linux-$arch.tar.gz"
     for f in release-public.pem SHA256SUMS SHA256SUMS.sig "$asset"; do
         curl --proto '=https' --proto-redir '=https' -fLsS --retry 2 "$base/$f" -o "$tmp/$f"
@@ -77,6 +77,87 @@ for _ in range(200):
 PY
 }
 
+setup_public_dashboard() {
+    local domain="$1" script_dir dport duser dpass
+    script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx apache2-utils
+
+    if [[ -f "$script_dir/cp-dash-proxy.py" ]]; then
+        install -m 0755 "$script_dir/cp-dash-proxy.py" /usr/local/bin/cp-dash-proxy
+    else
+        curl -fsSL "$RAW_BASE/cp-dash-proxy.py" -o /usr/local/bin/cp-dash-proxy
+        chmod 0755 /usr/local/bin/cp-dash-proxy
+    fi
+
+    cat > /etc/systemd/system/cp-dash-proxy.service <<'UNIT'
+[Unit]
+Description=CP-Tunnel Dashboard Proxy
+After=network.target cp-tunnel.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/cp-dash-proxy
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload
+    systemctl enable --now cp-dash-proxy
+
+    dport=$(pick_random_port)
+    read -rp "Dashboard HTTPS port [$dport]: " in_dp
+    dport="${in_dp:-$dport}"
+    duser="cpadmin_$(openssl rand -hex 2)"
+    dpass=$(openssl rand -base64 14 | tr -dc 'A-Za-z0-9!@#%^&*' | head -c 16)
+
+    rm -f /etc/nginx/sites-enabled/default
+    htpasswd -Bbc /etc/nginx/.cp-dash.htpasswd "$duser" "$dpass"
+    chmod 0640 /etc/nginx/.cp-dash.htpasswd
+    chgrp www-data /etc/nginx/.cp-dash.htpasswd
+
+    cat > /etc/nginx/sites-available/cp-dashboard <<NGX
+server {
+    listen $dport ssl http2;
+    listen [::]:$dport ssl http2;
+    server_name $domain;
+
+    ssl_certificate /etc/letsencrypt/live/$domain/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$domain/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+    ssl_prefer_server_ciphers on;
+
+    auth_basic "CP-Tunnel Dashboard";
+    auth_basic_user_file /etc/nginx/.cp-dash.htpasswd;
+
+    location / {
+        proxy_pass http://127.0.0.1:19081;
+        proxy_http_version 1.1;
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+NGX
+    ln -sf /etc/nginx/sites-available/cp-dashboard /etc/nginx/sites-enabled/cp-dashboard
+    nginx -t
+    systemctl enable --now nginx
+    systemctl reload nginx
+
+    mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+    printf '#!/bin/sh\nsystemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/nginx.sh
+    chmod +x /etc/letsencrypt/renewal-hooks/deploy/nginx.sh
+
+    echo "=== Public Web Dashboard Ready ==="
+    echo "URL      : https://$domain:$dport"
+    echo "Username : $duser"
+    echo "Password : $dpass"
+    echo "Change password anytime: sudo htpasswd -B /etc/nginx/.cp-dash.htpasswd $duser"
+}
+
 echo "=== CP-Tunnel Auto Installer ==="
 echo "1) Initialize new pair (generate upload/ & exit/ with random ports)"
 echo "2) Install Exit (Foreign) node from ./exit folder"
@@ -112,6 +193,16 @@ case "$choice" in
         bin_dir=$(download_verified_release)
         bash "$bin_dir/install.sh" "$role_dir" "/etc/letsencrypt/live/$dom/fullchain.pem" "/etc/letsencrypt/live/$dom/privkey.pem"
         install_mgr
+        if [[ "$choice" == "2" ]]; then
+            echo ""
+            echo "Web Dashboard Mode:"
+            echo "1) Local only (127.0.0.1:19080 via SSH tunnel)"
+            echo "2) Public HTTPS on $dom (nginx + SSL + random password)"
+            read -rp "Select [1-2] (default 1): " wchoice
+            if [[ "${wchoice:-1}" == "2" ]]; then
+                setup_public_dashboard "$dom"
+            fi
+        fi
         ;;
     4)
         install_mgr

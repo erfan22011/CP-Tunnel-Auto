@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CP-Tunnel Simple Manager & 4-Way Traffic Monitor (cp-mgr)
+# CP-Tunnel Simple Manager & Traffic Monitor (cp-mgr)
 # Self-hosted via https://github.com/erfan22011/CP-Tunnel-Auto
 
 RED='\033[0;31m'
@@ -38,7 +38,7 @@ show_status() {
     status_json="{}"
     [[ -x "$CPTUNNEL_BIN" ]] && status_json=$("$CPTUNNEL_BIN" status 2>/dev/null || echo "{}")
 
-    echo -e "${BOLD}${CYAN}=== CP-Tunnel Status & 4-Way Traffic ===${NC}"
+    echo -e "${BOLD}${CYAN}=== CP-Tunnel Status & Traffic (Tunnel Ports Only) ===${NC}"
     echo -e "Role           : ${BOLD}${role}${NC} ($( [[ "$role" == "upload" ]] && echo "Iran / Entry" || echo "Foreign / Exit" ))"
     echo -e "cp-tunnel      : $( [[ $(svc_state cp-tunnel) == "active" ]] && echo -e "${GREEN}active${NC}" || echo -e "${RED}$(svc_state cp-tunnel)${NC}" )"
     if [[ "$role" == "exit" ]]; then
@@ -56,65 +56,58 @@ def fmt_bytes(n):
         n /= 1024.0
     return f"{n:.2f} PB"
 
-def get_nic_bytes():
-    rx = tx = 0
-    try:
-        with open("/proc/net/dev") as f:
-            for line in f.readlines()[2:]:
-                iface, rest = line.split(":", 1)
-                iface = iface.strip()
-                if iface == "lo" or iface.startswith(("docker", "veth", "br-")):
-                    continue
-                cols = rest.split()
-                rx += int(cols[0])
-                tx += int(cols[8])
-    except Exception:
-        pass
-    return rx, tx
-
 try:
     d = json.loads(sys.argv[1])
 except Exception:
     d = {}
 
-role = d.get("role", "unknown")
+node_path = sys.argv[2]
+cfg = json.load(open(node_path)) if os.path.exists(node_path) else {}
+routes = cfg.get("InboundRoutes") or {}
+
+role = d.get("role", cfg.get("Role", "unknown"))
 t_up = d.get("upload_body_bytes", 0)
 t_down = d.get("download_body_bytes", 0)
-nic_rx, nic_tx = get_nic_bytes()
 
-print("\n--- 4-Way Traffic Summary ---")
+print("\n--- CP-Tunnel Traffic (Exclusive) ---")
 if role == "upload":
-    print(f"1) Tunnel Upload (Iran -> Foreign) : {fmt_bytes(t_up)}")
-    print(f"2) Tunnel Download (via Iran)      : {fmt_bytes(t_down)}")
-    print(f"3) Server NIC Upload (TX)          : {fmt_bytes(nic_tx)}")
-    print(f"4) Server NIC Download (RX)        : {fmt_bytes(nic_rx)}")
+    print(f"1) Tunnel Upload (Iran -> Foreign)   : {fmt_bytes(t_up)}")
+    print(f"2) Tunnel Download (via Iran)        : {fmt_bytes(t_down)}")
+    print(f"3) Total Tunnel Relay (Iran)         : {fmt_bytes(t_up + t_down)}")
 else:
-    print(f"1) Tunnel Upload (from Iran)       : {fmt_bytes(t_up)}")
-    print(f"2) Tunnel/Direct Download (Exit)   : {fmt_bytes(t_down)}")
-    print(f"3) Foreign NIC Upload (TX)         : {fmt_bytes(nic_tx)}")
-    print(f"4) Foreign NIC Download (RX)       : {fmt_bytes(nic_rx)}")
-
-if os.path.exists("/etc/x-ui/x-ui.db"):
-    try:
-        conn = sqlite3.connect("/etc/x-ui/x-ui.db")
-        row = conn.execute("SELECT SUM(up), SUM(down) FROM inbounds WHERE remark='CP-Tunnel'").fetchone()
-        conn.close()
-        if row and (row[0] is not None or row[1] is not None):
-            print(f"   3x-ui CP-Tunnel Inbound (Up/Dn) : {fmt_bytes(row[0] or 0)} / {fmt_bytes(row[1] or 0)}")
-    except Exception:
-        pass
+    print(f"1) Tunnel Upload (Raw XHTTP, Iran->Exit) : {fmt_bytes(t_up)}")
+    print(f"2) Direct Download (Raw XHTTP, Exit->Usr): {fmt_bytes(t_down)}")
+    if os.path.exists("/etc/x-ui/x-ui.db"):
+        try:
+            ports = []
+            for target in routes.values():
+                if target and ":" in target:
+                    try:
+                        ports.append(int(target.rsplit(":", 1)[1]))
+                    except ValueError:
+                        pass
+            conn = sqlite3.connect("/etc/x-ui/x-ui.db")
+            if ports:
+                q = f"SELECT SUM(up), SUM(down) FROM inbounds WHERE port IN ({','.join('?'*len(ports))})"
+                row = conn.execute(q, ports).fetchone()
+            else:
+                row = conn.execute("SELECT SUM(up), SUM(down) FROM inbounds WHERE remark='CP-Tunnel'").fetchone()
+            conn.close()
+            p_up = (row[0] or 0) if row else 0
+            p_dn = (row[1] or 0) if row else 0
+            print(f"3) Panel User Upload (3x-ui, Decrypted)  : {fmt_bytes(p_up)}")
+            print(f"4) Panel User Download (3x-ui, Decrypted): {fmt_bytes(p_dn)}")
+        except Exception:
+            pass
 
 print(f"\nActive Streams : {d.get('active_streams', 0)} (Accepted: {d.get('accepted_streams', 0)})")
 print(f"Errors         : upstream={d.get('upstream_errors', 0)}, busy_reject={d.get('busy_rejections', 0)}")
 
-node_path = sys.argv[2]
-if os.path.exists(node_path):
-    cfg = json.load(open(node_path))
-    print("\n--- Ports & Panel Routes ---")
+if cfg:
+    print("\n--- Tunneled Ports & Routes ---")
     for key in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr", "DashboardAddr"):
         if cfg.get(key):
             print(f"  {key:14}: {cfg[key]}")
-    routes = cfg.get("InboundRoutes") or {}
     if routes:
         for p, target in routes.items():
             print(f"  Route {p} -> {target if target else '(relay to exit)'}")
@@ -125,7 +118,7 @@ PY
 }
 
 watch_traffic() {
-    echo -e "${CYAN}Live 4-Way Traffic Monitor (every 2s — Ctrl+C to stop)${NC}"
+    echo -e "${CYAN}Live CP-Tunnel Traffic Monitor (every 2s — Ctrl+C to stop)${NC}"
     python3 - <<'PY'
 import json, subprocess, time, sys
 
@@ -137,19 +130,6 @@ def fmt_bytes(n):
         n /= 1024.0
     return f"{n:.2f} PB"
 
-def get_nic():
-    rx = tx = 0
-    with open("/proc/net/dev") as f:
-        for line in f.readlines()[2:]:
-            iface, rest = line.split(":", 1)
-            iface = iface.strip()
-            if iface == "lo" or iface.startswith(("docker", "veth", "br-")):
-                continue
-            cols = rest.split()
-            rx += int(cols[0])
-            tx += int(cols[8])
-    return rx, tx
-
 prev = None
 try:
     while True:
@@ -159,21 +139,18 @@ try:
             d = {}
         now = time.time()
         up, dn = d.get("upload_body_bytes", 0), d.get("download_body_bytes", 0)
-        rx, tx = get_nic()
         active = d.get("active_streams", 0)
+        role = d.get("role", "?")
         if prev:
             dt = max(0.1, now - prev[0])
             r_up = max(0.0, (up - prev[1]) / dt)
             r_dn = max(0.0, (dn - prev[2]) / dt)
-            r_tx = max(0.0, (tx - prev[3]) / dt)
-            r_rx = max(0.0, (rx - prev[4]) / dt)
         else:
-            r_up = r_dn = r_tx = r_rx = 0.0
-        prev = (now, up, dn, tx, rx)
+            r_up = r_dn = 0.0
+        prev = (now, up, dn)
         sys.stdout.write(
-            f"\rStreams:{active:<3} | TunUp:{fmt_bytes(up)}({fmt_bytes(r_up)}/s) "
-            f"| TunDn:{fmt_bytes(dn)}({fmt_bytes(r_dn)}/s) "
-            f"| NIC_TX:{fmt_bytes(r_tx)}/s | NIC_RX:{fmt_bytes(r_rx)}/s   "
+            f"\r[{role}] Streams:{active:<3} | Up:{fmt_bytes(up)} ({fmt_bytes(r_up)}/s) "
+            f"| Down:{fmt_bytes(dn)} ({fmt_bytes(r_dn)}/s)   "
         )
         sys.stdout.flush()
         time.sleep(2)
@@ -291,7 +268,7 @@ main_menu() {
     while true; do
         echo -e "\n${BOLD}${CYAN}=== CP-Tunnel Manager (cp-mgr) ===${NC}"
         echo -e "Role: ${BOLD}$(get_role)${NC} | Status: ${BOLD}$(svc_state cp-tunnel)${NC}"
-        echo "1) Status & 4-Way Traffic"
+        echo "1) Status & Traffic (Tunnel Only)"
         echo "2) Live Traffic Monitor"
         echo "3) Restart Tunnel"
         echo "4) Ports & Routes (Add / Remove / Change)"

@@ -4,7 +4,7 @@ set -euo pipefail
 # CP-Tunnel Automated Installer & Manager Setup
 # Wraps verified CP-Tunnel v1.0.2 binaries + Ubuntu 22.04 systemd fix + certbot + cp-mgr
 
-REPO_UPSTREAM="CyberPatcher/CP-Tunnel"
+REPO_UPSTREAM="erfan22011/CP-Tunnel-Auto"
 VERSION="v1.0.2"
 FINGERPRINT="3cc3ca28c9931e499ceb2d5f4a8166a7203e96d7d14431c8377823d57f3bfa10"
 MGR_RAW_URL="https://raw.githubusercontent.com/erfan22011/CP-Tunnel-Auto/main/cp-manager.sh"

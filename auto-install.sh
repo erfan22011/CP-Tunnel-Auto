@@ -11,6 +11,11 @@ RAW_BASE="https://raw.githubusercontent.com/$REPO_SELF/main"
 
 [[ $(id -u) -eq 0 ]] || { echo "Please run as root (sudo bash auto-install.sh)"; exit 1; }
 
+validate_port() {
+    local p="$1"
+    [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || { echo "Invalid port: $p" >&2; exit 1; }
+}
+
 install_mgr() {
     local script_dir
     script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -78,7 +83,7 @@ PY
 }
 
 setup_public_dashboard() {
-    local domain="$1" script_dir dport duser dpass
+    local domain="$1" script_dir dport duser dpass ir_ip ir_user
     script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
     apt-get update -qq
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx apache2-utils
@@ -109,13 +114,18 @@ UNIT
     dport=$(pick_random_port)
     read -rp "Dashboard HTTPS port [$dport]: " in_dp
     dport="${in_dp:-$dport}"
+    validate_port "$dport"
     duser="cpadmin_$(openssl rand -hex 2)"
-    dpass=$(openssl rand -base64 14 | tr -dc 'A-Za-z0-9!@#%^&*' | head -c 16)
+    dpass=$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9!@#%^&*' | head -c 16)
 
     rm -f /etc/nginx/sites-enabled/default
     htpasswd -Bbc /etc/nginx/.cp-dash.htpasswd "$duser" "$dpass"
     chmod 0640 /etc/nginx/.cp-dash.htpasswd
     chgrp www-data /etc/nginx/.cp-dash.htpasswd
+
+    cat > /etc/nginx/conf.d/cp-ratelimit.conf <<'RL'
+limit_req_zone $binary_remote_addr zone=cp_dash:10m rate=10r/s;
+RL
 
     cat > /etc/nginx/sites-available/cp-dashboard <<NGX
 server {
@@ -129,10 +139,15 @@ server {
     ssl_ciphers HIGH:!aNULL:!MD5;
     ssl_prefer_server_ciphers on;
 
+    add_header X-Frame-Options DENY always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+
     auth_basic "CP-Tunnel Dashboard";
     auth_basic_user_file /etc/nginx/.cp-dash.htpasswd;
 
     location / {
+        limit_req zone=cp_dash burst=20 nodelay;
         proxy_pass http://127.0.0.1:19088;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
@@ -150,6 +165,24 @@ NGX
     mkdir -p /etc/letsencrypt/renewal-hooks/deploy
     printf '#!/bin/sh\nsystemctl reload nginx\n' > /etc/letsencrypt/renewal-hooks/deploy/nginx.sh
     chmod +x /etc/letsencrypt/renewal-hooks/deploy/nginx.sh
+
+    read -rp "Iran server IP for live stats on dashboard (optional, Enter to skip): " ir_ip
+    if [[ -n "$ir_ip" ]]; then
+        read -rp "Iran SSH username [root]: " ir_user
+        ir_user="${ir_user:-root}"
+        test -f /etc/cp-tunnel/iran_stats_ed25519 || ssh-keygen -t ed25519 -N '' -f /etc/cp-tunnel/iran_stats_ed25519 >/dev/null
+        cat > /etc/cp-tunnel/iran_monitor.json <<JSON
+{
+  "host": "$ir_ip",
+  "user": "$ir_user",
+  "port": 22,
+  "key": "/etc/cp-tunnel/iran_stats_ed25519"
+}
+JSON
+        chmod 0600 /etc/cp-tunnel/iran_monitor.json
+        echo "Add this forced-command line to $ir_user@$ir_ip:~/.ssh/authorized_keys:"
+        echo "command=\"sudo -n /usr/local/bin/cptunnel status\",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty $(cat /etc/cp-tunnel/iran_stats_ed25519.pub)"
+    fi
 
     echo "=== Public Web Dashboard Ready ==="
     echo "URL      : https://$domain:$dport"
@@ -172,9 +205,9 @@ case "$choice" in
         p_up=$(pick_random_port)
         p_dn=$(pick_random_port)
         p_bh=$(pick_random_port)
-        read -rp "Upload port [$p_up]: " in_up; p_up="${in_up:-$p_up}"
-        read -rp "Download port [$p_dn]: " in_dn; p_dn="${in_dn:-$p_dn}"
-        read -rp "Backhaul port [$p_bh]: " in_bh; p_bh="${in_bh:-$p_bh}"
+        read -rp "Upload port [$p_up]: " in_up; p_up="${in_up:-$p_up}"; validate_port "$p_up"
+        read -rp "Download port [$p_dn]: " in_dn; p_dn="${in_dn:-$p_dn}"; validate_port "$p_dn"
+        read -rp "Backhaul port [$p_bh]: " in_bh; p_bh="${in_bh:-$p_bh}"; validate_port "$p_bh"
         bin_dir=$(download_verified_release)
         "$bin_dir/cptunnel" init \
             --upload "$up_dom:$p_up" \

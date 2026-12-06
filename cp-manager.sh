@@ -62,7 +62,13 @@ except Exception:
     d = {}
 
 node_path = sys.argv[2]
-cfg = json.load(open(node_path)) if os.path.exists(node_path) else {}
+cfg = {}
+if os.path.exists(node_path):
+    try:
+        with open(node_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        cfg = {}
 routes = cfg.get("InboundRoutes") or {}
 
 role = d.get("role", cfg.get("Role", "unknown"))
@@ -182,9 +188,17 @@ port_menu() {
         1)
             read -rp "XHTTP path (empty = random /connect/<hex>): " path
             [[ -z "$path" ]] && path="/connect/$(openssl rand -hex 8)"
+            if [[ "$path" == *".."* || ! "$path" =~ ^/[A-Za-z0-9._/-]{1,64}$ ]]; then
+                echo -e "${RED}Invalid path.${NC}"
+                return
+            fi
             if [[ "$role" == "exit" ]]; then
                 read -rp "Local panel port (default 19101): " lport
                 lport="${lport:-19101}"
+                if [[ ! "$lport" =~ ^[0-9]+$ ]] || (( lport < 1 || lport > 65535 )); then
+                    echo -e "${RED}Invalid port.${NC}"
+                    return
+                fi
                 "$CPTUNNEL_BIN" panel add "$path" "127.0.0.1:$lport"
             else
                 "$CPTUNNEL_BIN" panel add "$path" -
@@ -195,23 +209,29 @@ port_menu() {
         2)
             python3 - "$NODE_JSON" <<'PY'
 import json, sys
-routes = json.load(open(sys.argv[1])).get("InboundRoutes") or {}
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    routes = json.load(f).get("InboundRoutes") or {}
 for i, (k, v) in enumerate(routes.items(), 1):
     print(f"{i}) {k} -> {v}")
 PY
             read -rp "Exact path to remove (or empty to cancel): " path
             [[ -z "$path" ]] && return
             python3 - "$NODE_JSON" "$path" <<'PY'
-import json, sys
-cfg = json.load(open(sys.argv[1]))
+import json, os, sys, tempfile
+p, target = sys.argv[1], sys.argv[2]
+with open(p, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
 routes = cfg.get("InboundRoutes") or {}
-if sys.argv[2] in routes:
-    del routes[sys.argv[2]]
-    cfg["InboundRoutes"] = routes
-    json.dump(cfg, open(sys.argv[1], "w"), indent=2)
-    print("Removed:", sys.argv[2])
-else:
+if target not in routes:
     print("Path not found.")
+    sys.exit(1)
+del routes[target]
+cfg["InboundRoutes"] = routes
+fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(p))
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+os.replace(tmp, p)
+print("Removed:", target)
 PY
             systemctl restart cp-tunnel
             echo -e "${GREEN}Restarted cp-tunnel.${NC}"
@@ -219,7 +239,8 @@ PY
         3)
             python3 - "$NODE_JSON" <<'PY'
 import json, sys
-cfg = json.load(open(sys.argv[1]))
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    cfg = json.load(f)
 for k in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr"):
     if cfg.get(k):
         print(f"  {k}: {cfg[k]}")
@@ -227,21 +248,48 @@ PY
             read -rp "Field name to change port (e.g. ListenAddr / PublicAddr / BackhaulAddr): " field
             read -rp "New port number (1024-65535): " newport
             [[ -z "$field" || -z "$newport" ]] && return
+            if [[ ! "$newport" =~ ^[0-9]+$ ]] || (( newport < 1024 || newport > 65535 )); then
+                echo -e "${RED}Invalid port (must be 1024-65535).${NC}"
+                return
+            fi
             python3 - "$NODE_JSON" "$field" "$newport" <<'PY'
-import json, sys
-p, field, newport = sys.argv[1], sys.argv[2], sys.argv[3]
-cfg = json.load(open(p))
-val = cfg.get(field)
+import json, os, socket, subprocess, sys, tempfile
+p, field, newport = sys.argv[1], sys.argv[2], int(sys.argv[3])
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(("0.0.0.0", newport))
+except OSError:
+    print(f"Port {newport} is already in use!")
+    sys.exit(1)
+finally:
+    s.close()
+
+with open(p, "r", encoding="utf-8") as f:
+    old_cfg = json.load(f)
+val = old_cfg.get(field)
 if not val or ":" not in str(val):
     print("Invalid or missing field:", field)
     sys.exit(1)
+new_cfg = json.loads(json.dumps(old_cfg))
 host = str(val).rsplit(":", 1)[0]
-cfg[field] = f"{host}:{newport}"
-json.dump(cfg, open(p, "w"), indent=2)
-print(f"Updated {field} -> {cfg[field]}")
+new_cfg[field] = f"{host}:{newport}"
+
+def atomic_write(data):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(p))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, p)
+
+atomic_write(new_cfg)
+try:
+    subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
+    print(f"Updated {field} -> {new_cfg[field]} and restarted cp-tunnel.")
+except subprocess.CalledProcessError:
+    atomic_write(old_cfg)
+    subprocess.call(["systemctl", "restart", "cp-tunnel"])
+    print("cp-tunnel failed to restart on new port; rolled back to previous config.")
+    sys.exit(1)
 PY
-            systemctl restart cp-tunnel
-            echo -e "${GREEN}Port updated and cp-tunnel restarted. (Update the matching node/client if needed)${NC}"
             ;;
     esac
 }

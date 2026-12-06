@@ -3,7 +3,7 @@
 CP-Tunnel Unified Web Dashboard & Management Proxy (127.0.0.1:19080 -> 127.0.0.1:19088)
 - Serves a modern, lightweight, zero-CDN Persian RTL dashboard on /.
 - Proxies /status and /profiles to cptunnel's local dashboard (127.0.0.1:19080).
-- Provides /iran-status (restricted SSH) and /api/* management endpoints.
+- Provides /iran-status (restricted SSH) and CSRF-protected /api/* management endpoints.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,8 +11,10 @@ import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import subprocess
+import tempfile
 import time
 import urllib.request
 
@@ -209,13 +211,23 @@ function showOut(txt){
   el('out-box').textContent = txt;
 }
 async function api(url, body){
-  const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {cache:'no-store'};
+  const opt = body
+    ? {method:'POST', headers:{'Content-Type':'application/json','X-Requested-With':'fetch'}, body:JSON.stringify(body)}
+    : {cache:'no-store'};
   const r = await fetch(url, opt);
   return r.json();
 }
 function copyText(id){
   const v = el(id).value || el(id).textContent;
   navigator.clipboard.writeText(v).then(() => toast('کپی شد.')).catch(() => { el(id).select(); document.execCommand('copy'); toast('کپی شد.'); });
+}
+function mkBtn(text, cls, fn){
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = cls;
+  b.textContent = text;
+  b.addEventListener('click', fn);
+  return b;
 }
 
 async function tick(){
@@ -260,14 +272,27 @@ async function tick(){
 
 async function loadPorts(){
   const d = await api('/api/ports');
-  let html = '';
+  const box = el('port-list');
+  box.textContent = '';
   for(const [k,v] of Object.entries(d.addrs || {})){
-    html += `<div class="list-item"><span class="mono">${k}</span><span class="mono">${v}</span></div>`;
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    const s1 = document.createElement('span'); s1.className = 'mono'; s1.textContent = k;
+    const s2 = document.createElement('span'); s2.className = 'mono'; s2.textContent = v;
+    row.append(s1, s2);
+    box.appendChild(row);
   }
   for(const [p,t] of Object.entries(d.routes || {})){
-    html += `<div class="list-item"><span class="mono">${p} → ${t||'relay'}</span><button class="sm danger" onclick="delRoute('${p}')">حذف</button></div>`;
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    const s = document.createElement('span'); s.className = 'mono'; s.textContent = `${p} → ${t || 'relay'}`;
+    row.append(s, mkBtn('حذف', 'sm danger', () => delRoute(p)));
+    box.appendChild(row);
   }
-  el('port-list').innerHTML = html || '<div class="muted">مسیری ثبت نشده است</div>';
+  if(!box.children.length){
+    const m = document.createElement('div'); m.className = 'muted'; m.textContent = 'مسیری ثبت نشده است';
+    box.appendChild(m);
+  }
 }
 
 async function svc(action){
@@ -277,7 +302,7 @@ async function svc(action){
 }
 async function loadLogs(){
   const d = await api('/api/logs');
-  showOut(d.logs || 'لاگی یافت نشد');
+  showOut(d.logs || d.error || 'لاگی یافت نشد');
 }
 async function addRoute(){
   const path = el('add-path').value.trim();
@@ -306,15 +331,25 @@ async function changePort(){
 }
 async function loadUsers(){
   const d = await api('/api/users');
-  el('user-list').innerHTML = (d.users || []).map(u => `
-    <div class="list-item">
-      <b class="mono">${u}</b>
-      <div class="btns">
-        <button class="sm" onclick="userLink('${u}')">لینک</button>
-        <button class="sm sec" onclick="userJson('${u}')">JSON</button>
-        <button class="sm danger" onclick="delUser('${u}')">حذف</button>
-      </div>
-    </div>`).join('') || '<div class="muted">کاربری ثبت نشده است</div>';
+  const box = el('user-list');
+  box.textContent = '';
+  (d.users || []).forEach(u => {
+    const row = document.createElement('div');
+    row.className = 'list-item';
+    const nameEl = document.createElement('b'); nameEl.className = 'mono'; nameEl.textContent = u;
+    const btns = document.createElement('div'); btns.className = 'btns';
+    btns.append(
+      mkBtn('لینک', 'sm', () => userLink(u)),
+      mkBtn('JSON', 'sm sec', () => userJson(u)),
+      mkBtn('حذف', 'sm danger', () => delUser(u))
+    );
+    row.append(nameEl, btns);
+    box.appendChild(row);
+  });
+  if(!box.children.length){
+    const m = document.createElement('div'); m.className = 'muted'; m.textContent = 'کاربری ثبت نشده است';
+    box.appendChild(m);
+  }
 }
 async function addUser(){
   const name = el('new-user').value.trim();
@@ -366,6 +401,37 @@ loadUsers();
 """
 
 
+def get_node_cfg():
+    if not os.path.exists(NODE_JSON):
+        return {}
+    with open(NODE_JSON, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def atomic_write_json(path, data):
+    d = os.path.dirname(path)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def is_port_free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("0.0.0.0", int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def get_iran_status():
     now = time.time()
     if _iran_cache["data"] is not None and (now - _iran_cache["ts"]) < 3.0:
@@ -373,7 +439,8 @@ def get_iran_status():
     if not os.path.exists(CONFIG_PATH):
         return {"error": "iran_monitor.json not configured"}
     try:
-        cfg = json.load(open(CONFIG_PATH))
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
         out = subprocess.check_output(
             [
                 "ssh",
@@ -400,7 +467,7 @@ def get_xui_stats():
     if not os.path.exists("/etc/x-ui/x-ui.db"):
         return {"up": 0, "down": 0}
     try:
-        cfg = json.load(open(NODE_JSON)) if os.path.exists(NODE_JSON) else {}
+        cfg = get_node_cfg()
         routes = cfg.get("InboundRoutes") or {}
         ports = []
         for target in routes.values():
@@ -426,7 +493,7 @@ def valid_name(val):
 
 
 def valid_path(val):
-    return bool(re.fullmatch(r"/[A-Za-z0-9._/-]{1,64}", val or ""))
+    return bool(re.fullmatch(r"/[A-Za-z0-9._/-]{1,64}", val or "")) and ".." not in val
 
 
 def valid_port(val):
@@ -468,12 +535,15 @@ class DashProxyHandler(BaseHTTPRequestHandler):
         if route == "/api/xui-stats":
             return self.send_json(get_xui_stats())
         if route == "/api/ports":
-            cfg = json.load(open(NODE_JSON)) if os.path.exists(NODE_JSON) else {}
+            cfg = get_node_cfg()
             addrs = {k: cfg[k] for k in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr") if cfg.get(k)}
             return self.send_json({"addrs": addrs, "routes": cfg.get("InboundRoutes") or {}})
         if route == "/api/logs":
-            out = subprocess.check_output(["journalctl", "-u", "cp-tunnel", "-n", "40", "--no-pager"], text=True, stderr=subprocess.STDOUT)
-            return self.send_json({"logs": out})
+            try:
+                out = subprocess.check_output(["journalctl", "-u", "cp-tunnel", "-n", "40", "--no-pager"], text=True, stderr=subprocess.STDOUT)
+                return self.send_json({"logs": out})
+            except Exception as exc:
+                return self.send_json({"error": str(exc)}, 500)
         if route == "/api/users":
             try:
                 out = subprocess.check_output([CPTUNNEL_BIN, "user", "list"], text=True, stderr=subprocess.DEVNULL)
@@ -505,90 +575,113 @@ class DashProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
+        if self.headers.get("X-Requested-With") != "fetch":
+            return self.send_json({"error": "CSRF check failed"}, 403)
+
         route = self.path.split("?")[0]
         try:
             data = self.read_json()
         except Exception:
             return self.send_json({"error": "Invalid JSON"}, 400)
 
-        if route == "/api/service":
-            act = data.get("action")
-            if act not in ("restart", "start", "stop"):
-                return self.send_json({"error": "Invalid action"}, 400)
-            subprocess.check_call(["systemctl", act, "cp-tunnel-core"])
-            subprocess.check_call(["systemctl", act, "cp-tunnel"])
-            return self.send_json({"message": f"Service {act} completed."})
+        try:
+            if route == "/api/service":
+                act = data.get("action")
+                if act not in ("restart", "start", "stop"):
+                    return self.send_json({"error": "Invalid action"}, 400)
+                if get_node_cfg().get("Role") == "exit":
+                    subprocess.check_call(["systemctl", act, "cp-tunnel-core"])
+                subprocess.check_call(["systemctl", act, "cp-tunnel"])
+                return self.send_json({"message": f"Service {act} completed."})
 
-        if route == "/api/route/add":
-            path = data.get("path") or f"/connect/{secrets.token_hex(8)}"
-            port = str(data.get("port") or "19101")
-            if not valid_path(path) or not valid_port(port):
-                return self.send_json({"error": "Invalid path or port"}, 400)
-            subprocess.check_call([CPTUNNEL_BIN, "panel", "add", path, f"127.0.0.1:{port}"])
-            subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
-            return self.send_json({"message": f"Added {path} -> 127.0.0.1:{port} & restarted cp-tunnel."})
+            if route == "/api/route/add":
+                path = data.get("path") or f"/connect/{secrets.token_hex(8)}"
+                port = str(data.get("port") or "19101")
+                if not valid_path(path) or not valid_port(port):
+                    return self.send_json({"error": "Invalid path or port"}, 400)
+                subprocess.check_call([CPTUNNEL_BIN, "panel", "add", path, f"127.0.0.1:{port}"])
+                subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
+                return self.send_json({"message": f"Added {path} -> 127.0.0.1:{port} & restarted cp-tunnel."})
 
-        if route == "/api/route/remove":
-            path = data.get("path", "")
-            if not valid_path(path):
-                return self.send_json({"error": "Invalid path"}, 400)
-            cfg = json.load(open(NODE_JSON))
-            routes = cfg.get("InboundRoutes") or {}
-            if path not in routes:
-                return self.send_json({"error": "Route not found"}, 404)
-            del routes[path]
-            cfg["InboundRoutes"] = routes
-            json.dump(cfg, open(NODE_JSON, "w"), indent=2)
-            subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
-            return self.send_json({"message": f"Removed {path} & restarted cp-tunnel."})
+            if route == "/api/route/remove":
+                path = data.get("path", "")
+                if not valid_path(path):
+                    return self.send_json({"error": "Invalid path"}, 400)
+                cfg = get_node_cfg()
+                routes = cfg.get("InboundRoutes") or {}
+                if path not in routes:
+                    return self.send_json({"error": "Route not found"}, 404)
+                old_cfg = json.loads(json.dumps(cfg))
+                del routes[path]
+                cfg["InboundRoutes"] = routes
+                atomic_write_json(NODE_JSON, cfg)
+                try:
+                    subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
+                except Exception as exc:
+                    atomic_write_json(NODE_JSON, old_cfg)
+                    subprocess.call(["systemctl", "restart", "cp-tunnel"])
+                    return self.send_json({"error": f"Restart failed, rolled back: {exc}"}, 500)
+                return self.send_json({"message": f"Removed {path} & restarted cp-tunnel."})
 
-        if route == "/api/port/change":
-            field = data.get("field", "")
-            port = str(data.get("port", ""))
-            if field not in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr") or not valid_port(port):
-                return self.send_json({"error": "Invalid field or port"}, 400)
-            cfg = json.load(open(NODE_JSON))
-            val = cfg.get(field)
-            if not val or ":" not in str(val):
-                return self.send_json({"error": f"{field} not present in node.json"}, 400)
-            host = str(val).rsplit(":", 1)[0]
-            cfg[field] = f"{host}:{port}"
-            json.dump(cfg, open(NODE_JSON, "w"), indent=2)
-            subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
-            return self.send_json({"message": f"Updated {field} -> {cfg[field]} & restarted cp-tunnel."})
+            if route == "/api/port/change":
+                field = data.get("field", "")
+                port = str(data.get("port", ""))
+                if field not in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr") or not valid_port(port):
+                    return self.send_json({"error": "Invalid field or port"}, 400)
+                if not is_port_free(port):
+                    return self.send_json({"error": f"Port {port} is already in use"}, 409)
+                cfg = get_node_cfg()
+                val = cfg.get(field)
+                if not val or ":" not in str(val):
+                    return self.send_json({"error": f"{field} not present in node.json"}, 400)
+                old_cfg = json.loads(json.dumps(cfg))
+                host = str(val).rsplit(":", 1)[0]
+                cfg[field] = f"{host}:{port}"
+                atomic_write_json(NODE_JSON, cfg)
+                try:
+                    subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
+                except Exception as exc:
+                    atomic_write_json(NODE_JSON, old_cfg)
+                    subprocess.call(["systemctl", "restart", "cp-tunnel"])
+                    return self.send_json({"error": f"Restart failed, rolled back: {exc}"}, 500)
+                return self.send_json({"message": f"Updated {field} -> {cfg[field]} & restarted cp-tunnel."})
 
-        if route == "/api/users/add":
-            name = data.get("name", "")
-            if not valid_name(name):
-                return self.send_json({"error": "Invalid username"}, 400)
-            subprocess.check_call([CPTUNNEL_BIN, "user", "add", name])
-            subprocess.check_call(["systemctl", "restart", "cp-tunnel-core"])
-            link = subprocess.check_output([CPTUNNEL_BIN, "user", "link", name], text=True).strip()
-            return self.send_json({"link": link})
+            if route == "/api/users/add":
+                name = data.get("name", "")
+                if not valid_name(name):
+                    return self.send_json({"error": "Invalid username"}, 400)
+                subprocess.check_call([CPTUNNEL_BIN, "user", "add", name])
+                subprocess.check_call(["systemctl", "restart", "cp-tunnel-core"])
+                link = subprocess.check_output([CPTUNNEL_BIN, "user", "link", name], text=True).strip()
+                return self.send_json({"link": link})
 
-        if route == "/api/users/remove":
-            name = data.get("name", "")
-            if not valid_name(name):
-                return self.send_json({"error": "Invalid username"}, 400)
-            subprocess.check_call([CPTUNNEL_BIN, "user", "remove", name])
-            subprocess.check_call(["systemctl", "restart", "cp-tunnel-core"])
-            return self.send_json({"message": f"Removed user {name}"})
+            if route == "/api/users/remove":
+                name = data.get("name", "")
+                if not valid_name(name):
+                    return self.send_json({"error": "Invalid username"}, 400)
+                subprocess.check_call([CPTUNNEL_BIN, "user", "remove", name])
+                subprocess.check_call(["systemctl", "restart", "cp-tunnel-core"])
+                return self.send_json({"message": f"Removed user {name}"})
 
-        if route == "/api/users/link":
-            name = data.get("name", "")
-            if not valid_name(name):
-                return self.send_json({"error": "Invalid username"}, 400)
-            link = subprocess.check_output([CPTUNNEL_BIN, "user", "link", name], text=True).strip()
-            return self.send_json({"link": link})
+            if route == "/api/users/link":
+                name = data.get("name", "")
+                if not valid_name(name):
+                    return self.send_json({"error": "Invalid username"}, 400)
+                link = subprocess.check_output([CPTUNNEL_BIN, "user", "link", name], text=True).strip()
+                return self.send_json({"link": link})
 
-        if route == "/api/users/json":
-            name = data.get("name", "")
-            if not valid_name(name):
-                return self.send_json({"error": "Invalid username"}, 400)
-            out = subprocess.check_output([CPTUNNEL_BIN, "user", "json", name], text=True).strip()
-            return self.send_json({"json": out})
+            if route == "/api/users/json":
+                name = data.get("name", "")
+                if not valid_name(name):
+                    return self.send_json({"error": "Invalid username"}, 400)
+                out = subprocess.check_output([CPTUNNEL_BIN, "user", "json", name], text=True).strip()
+                return self.send_json({"json": out})
 
-        return self.send_json({"error": "Not found"}, 404)
+            return self.send_json({"error": "Not found"}, 404)
+        except subprocess.CalledProcessError as exc:
+            return self.send_json({"error": f"Command failed (exit {exc.returncode})"}, 500)
+        except Exception as exc:
+            return self.send_json({"error": str(exc)}, 500)
 
 
 if __name__ == "__main__":

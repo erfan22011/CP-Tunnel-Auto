@@ -225,6 +225,19 @@ case "$choice" in
         issue_cert_if_needed "$dom"
         bin_dir=$(download_verified_release)
         bash "$bin_dir/install.sh" "$role_dir" "/etc/letsencrypt/live/$dom/fullchain.pem" "/etc/letsencrypt/live/$dom/privkey.pem"
+        mkdir -p /etc/systemd/system/cp-tunnel.service.d
+        printf '[Service]\nEnvironment=GOMAXPROCS=4\n' > /etc/systemd/system/cp-tunnel.service.d/override.conf
+        if [[ "$choice" == "3" && -f /etc/cp-tunnel/node.json ]]; then
+            python3 - <<'PY'
+import json
+p = "/etc/cp-tunnel/node.json"
+cfg = json.load(open(p))
+cfg["BackhaulMaxAgeSeconds"] = 120
+json.dump(cfg, open(p, "w"), indent=2)
+PY
+        fi
+        systemctl daemon-reload
+        systemctl restart cp-tunnel
         install_mgr
         if [[ "$choice" == "2" ]]; then
             echo ""

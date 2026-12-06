@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 CP-Tunnel Unified Web Dashboard & Management Proxy (127.0.0.1:19080 -> 127.0.0.1:19088)
-- Serves a modern, lightweight, zero-CDN Persian RTL dashboard on /.
+- Serves a modern, lightweight, zero-CDN Persian RTL dashboard with Day/Night theme toggle.
 - Proxies /status and /profiles to cptunnel's local dashboard (127.0.0.1:19080).
 - Provides /iran-status (restricted SSH) and CSRF-protected /api/* management endpoints.
 """
@@ -28,47 +28,62 @@ LISTEN_PORT = 19088
 _iran_cache = {"ts": 0.0, "data": None}
 
 DASHBOARD_HTML = """<!doctype html>
-<html dir="rtl" lang="fa">
+<html dir="rtl" lang="fa" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>CP-Tunnel | پنل مدیریت تانل</title>
+<title>CP-Tunnel | پنل مدیریت</title>
 <style>
 :root{
-  --bg:#0b1215;--panel:#111c21;--panel2:#15242b;--border:#20353e;
-  --text:#e6f1ef;--muted:#8aa6a0;--accent:#10b981;--accent2:#38bdf8;
-  --danger:#ef4444;--warn:#f59e0b;--radius:14px;
+  --bg:#0a1114;--panel:#111c21;--panel2:#16262e;--border:#213740;
+  --text:#e8f3f1;--muted:#8aa6a0;--accent:#10b981;--accent-text:#042419;
+  --hero-ex:linear-gradient(135deg,#0d2a24 0%,#102029 100%);
+  --hero-ir:linear-gradient(135deg,#0f2336 0%,#111c28 100%);
+  --hero-ex-bd:#1d4d42;--hero-ir-bd:#1e4466;
+  --val-ex:#a7f3d0;--val-ir:#bae6fd;--pre-bg:#070c0e;--pre-fg:#a7f3d0;
+  --danger:#ef4444;--warn:#f59e0b;--radius:15px;
+  --shadow:0 6px 20px rgba(0,0,0,.22);
+}
+html[data-theme="light"]{
+  --bg:#f2f6f5;--panel:#ffffff;--panel2:#f7faf9;--border:#d7e2de;
+  --text:#0f2622;--muted:#526e68;--accent:#059669;--accent-text:#ffffff;
+  --hero-ex:linear-gradient(135deg,#ecfdf5 0%,#f0fdfa 100%);
+  --hero-ir:linear-gradient(135deg,#eff6ff 0%,#f0f9ff 100%);
+  --hero-ex-bd:#a7f3d0;--hero-ir-bd:#bae6fd;
+  --val-ex:#047857;--val-ir:#0369a1;--pre-bg:#0f172a;--pre-fg:#a7f3d0;
+  --shadow:0 4px 16px rgba(15,38,34,.06);
 }
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.7 Tahoma,system-ui,-apple-system,sans-serif}
-.wrap{max-width:1140px;margin:auto;padding:20px 16px 48px}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.7 Tahoma,system-ui,-apple-system,sans-serif;transition:background .2s,color .2s}
+.wrap{max-width:1160px;margin:auto;padding:18px 16px 48px}
 header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;
-  padding:14px 20px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);margin-bottom:18px}
-.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;letter-spacing:.3px}
+  padding:14px 20px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);
+  margin-bottom:16px;box-shadow:var(--shadow)}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 0 rgba(16,185,129,.7);animation:pulse 2s infinite}
 .dot.off{background:var(--danger);animation:none}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.7)}70%{box-shadow:0 0 0 8px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
 .badge{font-size:12px;padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
 .grid{display:grid;gap:14px}
-.g2{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
-.g3{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:18px}
-.card h2{margin:0 0 12px;font-size:15px;color:var(--text);display:flex;align-items:center;justify-content:space-between}
-.hero{background:linear-gradient(135deg,#0f2924 0%,#102029 100%);border-color:#1e4a40}
-.hero.iran{background:linear-gradient(135deg,#102336 0%,#111c28 100%);border-color:#1f4263}
+.g2{grid-template-columns:repeat(auto-fit,minmax(310px,1fr))}
+.g3{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:18px;box-shadow:var(--shadow)}
+.card h2{margin:0 0 12px;font-size:15px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.hero{background:var(--hero-ex);border-color:var(--hero-ex-bd)}
+.hero.iran{background:var(--hero-ir);border-color:var(--hero-ir-bd)}
 .stat-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .stat-lbl{font-size:12px;color:var(--muted)}
-.stat-val{font:700 24px/1.3 ui-monospace,SFMono-Regular,Consolas,monospace;color:#a7f3d0;margin-top:4px;direction:ltr;text-align:right}
-.iran .stat-val{color:#bae6fd}
-.mini{background:var(--panel2);border:1px solid var(--border);border-radius:11px;padding:12px 14px}
+.stat-val{font:700 24px/1.3 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--val-ex);margin-top:4px;direction:ltr;text-align:right}
+.iran .stat-val{color:var(--val-ir)}
+.mini{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:14px;box-shadow:var(--shadow)}
 .mini b{display:block;font:700 20px ui-monospace,monospace;margin-top:4px;direction:ltr;text-align:right}
 label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
 input,select,textarea{width:100%;padding:9px 11px;border-radius:9px;border:1px solid var(--border);
-  background:var(--bg);color:var(--text);font:13px ui-monospace,monospace;margin-bottom:10px;outline:none}
+  background:var(--panel2);color:var(--text);font:13px ui-monospace,monospace;margin-bottom:10px;outline:none}
 input:focus,select:focus,textarea:focus{border-color:var(--accent)}
-.btns{display:flex;gap:8px;flex-wrap:wrap}
-button{border:0;border-radius:9px;padding:9px 15px;font:600 13px Tahoma,sans-serif;cursor:pointer;
-  background:var(--accent);color:#042419;transition:opacity .15s,transform .1s}
+.btns{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{border:0;border-radius:9px;padding:8px 14px;font:600 13px Tahoma,sans-serif;cursor:pointer;
+  background:var(--accent);color:var(--accent-text);transition:opacity .15s,transform .1s}
 button:hover{opacity:.9}button:active{transform:scale(.98)}
 button.sec{background:var(--panel2);color:var(--text);border:1px solid var(--border)}
 button.warn{background:var(--warn);color:#1f1300}
@@ -77,10 +92,10 @@ button.sm{padding:5px 10px;font-size:12px}
 .list-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;
   border-radius:9px;background:var(--panel2);border:1px solid var(--border);margin-bottom:8px;flex-wrap:wrap}
 .mono{font-family:ui-monospace,monospace;direction:ltr}
-pre{background:#070c0e;border:1px solid var(--border);color:#a7f3d0;padding:12px;border-radius:10px;
+pre{background:var(--pre-bg);border:1px solid var(--border);color:var(--pre-fg);padding:12px;border-radius:10px;
   overflow:auto;max-height:260px;font:12px/1.5 ui-monospace,monospace;direction:ltr;margin:10px 0 0}
-.toast{position:fixed;bottom:20px;left:20px;background:#132a24;border:1px solid var(--accent);color:#d1fae5;
-  padding:10px 16px;border-radius:10px;font-size:13px;z-index:99;display:none;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+.toast{position:fixed;bottom:20px;left:20px;background:var(--panel);border:1px solid var(--accent);color:var(--text);
+  padding:10px 16px;border-radius:10px;font-size:13px;z-index:99;display:none;box-shadow:0 8px 24px rgba(0,0,0,.25)}
 .muted{font-size:12px;color:var(--muted)}
 </style>
 </head>
@@ -88,9 +103,10 @@ pre{background:#070c0e;border:1px solid var(--border);color:#a7f3d0;padding:12px
 <div class="wrap">
   <header>
     <div class="brand"><span id="dot" class="dot"></span><span>CP-Tunnel</span><span id="role-badge" class="badge">گره خروجی</span></div>
-    <div class="btns" style="align-items:center">
+    <div class="btns">
       <span id="state" class="badge">در حال اتصال…</span>
       <span id="updated" class="badge">—</span>
+      <button id="theme-btn" class="sm sec" type="button" onclick="toggleTheme()">حالت روز</button>
     </div>
   </header>
 
@@ -178,7 +194,7 @@ pre{background:#070c0e;border:1px solid var(--border);color:#a7f3d0;padding:12px
 
   <div class="card" style="margin-top:14px">
     <h2><span>کاربران داخلی CP-Tunnel</span><button class="sm sec" onclick="loadUsers()">بروزرسانی</button></h2>
-    <div class="btns" style="margin-bottom:12px;align-items:center">
+    <div class="btns" style="margin-bottom:12px">
       <input id="new-user" class="mono" placeholder="نام کاربر جدید" style="max-width:240px;margin:0">
       <button onclick="addUser()">ساخت کاربر</button>
     </div>
@@ -191,6 +207,22 @@ pre{background:#070c0e;border:1px solid var(--border);color:#a7f3d0;padding:12px
 <script>
 const el = id => document.getElementById(id);
 let profile = null;
+
+function applyTheme(t){
+  document.documentElement.setAttribute('data-theme', t);
+  el('theme-btn').textContent = t === 'light' ? 'حالت شب' : 'حالت روز';
+  try{ localStorage.setItem('cp_theme', t); }catch{}
+}
+function toggleTheme(){
+  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
+}
+(function initTheme(){
+  let saved = null;
+  try{ saved = localStorage.getItem('cp_theme'); }catch{}
+  if(!saved && window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) saved = 'light';
+  applyTheme(saved || 'dark');
+})();
 
 function fmtB(n){
   n = Number(n || 0);
@@ -536,7 +568,7 @@ class DashProxyHandler(BaseHTTPRequestHandler):
             return self.send_json(get_xui_stats())
         if route == "/api/ports":
             cfg = get_node_cfg()
-            addrs = {k: cfg[k] for k in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr") if cfg.get(k)}
+            addrs = {k: cfg[k] for k in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr", "PublicListen", "BackListen") if cfg.get(k)}
             return self.send_json({"addrs": addrs, "routes": cfg.get("InboundRoutes") or {}})
         if route == "/api/logs":
             try:
@@ -626,7 +658,7 @@ class DashProxyHandler(BaseHTTPRequestHandler):
             if route == "/api/port/change":
                 field = data.get("field", "")
                 port = str(data.get("port", ""))
-                if field not in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr") or not valid_port(port):
+                if field not in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr", "PublicListen", "BackListen") or not valid_port(port):
                     return self.send_json({"error": "Invalid field or port"}, 400)
                 if not is_port_free(port):
                     return self.send_json({"error": f"Port {port} is already in use"}, 409)

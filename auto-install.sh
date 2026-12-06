@@ -116,6 +116,7 @@ After=network.target cp-tunnel.service
 
 [Service]
 ExecStart=/usr/bin/python3 /usr/local/bin/cp-dash-proxy
+NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectKernelTunables=yes
@@ -135,7 +136,7 @@ UNIT
     dport="${in_dp:-$dport}"
     validate_port "$dport"
     duser="cpadmin_$(openssl rand -hex 2)"
-    dpass=$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9!@#%^&*' | head -c 16)
+    dpass=$(python3 -c 'import secrets, string; a=string.ascii_letters+string.digits+"!@#%^&*"; print("".join(secrets.choice(a) for _ in range(16)))')
 
     rm -f /etc/nginx/sites-enabled/default
     htpasswd -Bbc /etc/nginx/.cp-dash.htpasswd "$duser" "$dpass"

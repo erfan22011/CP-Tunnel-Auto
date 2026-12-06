@@ -196,7 +196,7 @@ pre{background:var(--pre-bg);border:1px solid var(--border);color:var(--pre-fg);
     </div>
   </div>
 
-  <div class="card" style="margin-top:14px">
+  <div id="users-card" class="card" style="margin-top:14px">
     <h2><span>کاربران داخلی CP-Tunnel</span><button class="sm sec" onclick="loadUsers()">بروزرسانی</button></h2>
     <div class="btns" style="margin-bottom:12px">
       <input id="new-user" class="mono" placeholder="نام کاربر جدید" style="max-width:240px;margin:0">
@@ -272,6 +272,7 @@ async function tick(){
     el('dot').className = 'dot';
     el('state').textContent = 'آنلاین';
     el('role-badge').textContent = d.role === 'upload' ? 'گره ایران (Upload)' : 'گره خارج (Exit)';
+    el('users-card').style.display = d.role === 'upload' ? 'none' : 'block';
     el('ex-up').textContent = fmtB(d.upload_body_bytes);
     el('ex-dn').textContent = fmtB(d.download_body_bytes);
     el('ex-streams').textContent = (d.active_streams || 0) + ' فعال';

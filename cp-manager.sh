@@ -217,24 +217,33 @@ PY
             read -rp "Exact path to remove (or empty to cancel): " path
             [[ -z "$path" ]] && return
             python3 - "$NODE_JSON" "$path" <<'PY'
-import json, os, sys, tempfile
+import json, os, subprocess, sys, tempfile
 p, target = sys.argv[1], sys.argv[2]
 with open(p, "r", encoding="utf-8") as f:
-    cfg = json.load(f)
-routes = cfg.get("InboundRoutes") or {}
+    old_cfg = json.load(f)
+routes = old_cfg.get("InboundRoutes") or {}
 if target not in routes:
     print("Path not found.")
     sys.exit(1)
-del routes[target]
-cfg["InboundRoutes"] = routes
-fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(p))
-with os.fdopen(fd, "w", encoding="utf-8") as f:
-    json.dump(cfg, f, indent=2)
-os.replace(tmp, p)
-print("Removed:", target)
+new_cfg = json.loads(json.dumps(old_cfg))
+del new_cfg["InboundRoutes"][target]
+
+def atomic_write(data):
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(p))
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, p)
+
+atomic_write(new_cfg)
+try:
+    subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
+    print("Removed:", target)
+except subprocess.CalledProcessError:
+    atomic_write(old_cfg)
+    subprocess.call(["systemctl", "restart", "cp-tunnel"])
+    print("Restart failed; rolled back.")
+    sys.exit(1)
 PY
-            systemctl restart cp-tunnel
-            echo -e "${GREEN}Restarted cp-tunnel.${NC}"
             ;;
         3)
             python3 - "$NODE_JSON" <<'PY'

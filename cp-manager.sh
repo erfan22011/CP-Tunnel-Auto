@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# CP-Tunnel Easy Manager & Traffic Monitor
-# Compatible with Ubuntu 22.04 / 24.04 and CP-Tunnel v1.0.2+
+# CP-Tunnel Simple Manager & 4-Way Traffic Monitor (cp-mgr)
+# Self-hosted via https://github.com/erfan22011/CP-Tunnel-Auto
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -33,20 +33,20 @@ svc_state() {
 }
 
 show_status() {
-    local role
+    local role status_json
     role=$(get_role)
-    echo -e "${BOLD}${CYAN}=== CP-Tunnel Status & Traffic ===${NC}"
-    echo -e "Node Role      : ${BOLD}${role}${NC} ($( [[ "$role" == "upload" ]] && echo "Iran / Entry" || echo "Foreign / Exit" ))"
+    status_json="{}"
+    [[ -x "$CPTUNNEL_BIN" ]] && status_json=$("$CPTUNNEL_BIN" status 2>/dev/null || echo "{}")
+
+    echo -e "${BOLD}${CYAN}=== CP-Tunnel Status & 4-Way Traffic ===${NC}"
+    echo -e "Role           : ${BOLD}${role}${NC} ($( [[ "$role" == "upload" ]] && echo "Iran / Entry" || echo "Foreign / Exit" ))"
     echo -e "cp-tunnel      : $( [[ $(svc_state cp-tunnel) == "active" ]] && echo -e "${GREEN}active${NC}" || echo -e "${RED}$(svc_state cp-tunnel)${NC}" )"
     if [[ "$role" == "exit" ]]; then
         echo -e "cp-tunnel-core : $( [[ $(svc_state cp-tunnel-core) == "active" ]] && echo -e "${GREEN}active${NC}" || echo -e "${RED}$(svc_state cp-tunnel-core)${NC}" )"
     fi
 
-    if [[ -x "$CPTUNNEL_BIN" ]]; then
-        local status_json
-        status_json=$("$CPTUNNEL_BIN" status 2>/dev/null || echo "{}")
-        python3 - "$status_json" <<'PY'
-import json, sys
+    python3 - "$status_json" "$NODE_JSON" <<'PY'
+import json, os, sqlite3, sys
 
 def fmt_bytes(n):
     n = float(n or 0)
@@ -56,50 +56,76 @@ def fmt_bytes(n):
         n /= 1024.0
     return f"{n:.2f} PB"
 
+def get_nic_bytes():
+    rx = tx = 0
+    try:
+        with open("/proc/net/dev") as f:
+            for line in f.readlines()[2:]:
+                iface, rest = line.split(":", 1)
+                iface = iface.strip()
+                if iface == "lo" or iface.startswith(("docker", "veth", "br-")):
+                    continue
+                cols = rest.split()
+                rx += int(cols[0])
+                tx += int(cols[8])
+    except Exception:
+        pass
+    return rx, tx
+
 try:
     d = json.loads(sys.argv[1])
 except Exception:
     d = {}
 
-if not d:
-    print("Traffic stats  : unavailable (service not running)")
-    sys.exit(0)
+role = d.get("role", "unknown")
+t_up = d.get("upload_body_bytes", 0)
+t_down = d.get("download_body_bytes", 0)
+nic_rx, nic_tx = get_nic_bytes()
 
-up = d.get("upload_body_bytes", 0)
-down = d.get("download_body_bytes", 0)
-print(f"Upload Traffic : {fmt_bytes(up)} ({up} bytes)")
-print(f"Download Traffic: {fmt_bytes(down)} ({down} bytes)")
-print(f"Total Traffic  : {fmt_bytes(up + down)}")
-print(f"Active Streams : {d.get('active_streams', 0)} (Accepted: {d.get('accepted_streams', 0)})")
-print(f"Errors / Reject: upstream_errors={d.get('upstream_errors', 0)}, busy_rejections={d.get('busy_rejections', 0)}")
-cap = d.get("capacity", {})
-if cap:
-    print(f"Resources      : CPUs={cap.get('CPUs')}, RAM={cap.get('MemoryMiB')} MiB, Sockets={cap.get('Sockets')}, Pools={cap.get('Pools')}")
-PY
-    fi
-
-    if [[ -f "$NODE_JSON" ]]; then
-        echo -e "\n${BOLD}Configured Ports & Panel Routes:${NC}"
-        python3 - "$NODE_JSON" <<'PY'
-import json, sys
-cfg = json.load(open(sys.argv[1]))
-for key in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr", "DashboardAddr"):
-    if cfg.get(key):
-        print(f"  {key:15}: {cfg[key]}")
-routes = cfg.get("InboundRoutes") or {}
-if routes:
-    print("  InboundRoutes  :")
-    for p, target in routes.items():
-        print(f"    {p} -> {target if target else '(relay to exit)'}")
+print("\n--- 4-Way Traffic Summary ---")
+if role == "upload":
+    print(f"1) Tunnel Upload (Iran -> Foreign) : {fmt_bytes(t_up)}")
+    print(f"2) Tunnel Download (via Iran)      : {fmt_bytes(t_down)}")
+    print(f"3) Server NIC Upload (TX)          : {fmt_bytes(nic_tx)}")
+    print(f"4) Server NIC Download (RX)        : {fmt_bytes(nic_rx)}")
 else:
-    print("  InboundRoutes  : (none)")
+    print(f"1) Tunnel Upload (from Iran)       : {fmt_bytes(t_up)}")
+    print(f"2) Tunnel/Direct Download (Exit)   : {fmt_bytes(t_down)}")
+    print(f"3) Foreign NIC Upload (TX)         : {fmt_bytes(nic_tx)}")
+    print(f"4) Foreign NIC Download (RX)       : {fmt_bytes(nic_rx)}")
+
+if os.path.exists("/etc/x-ui/x-ui.db"):
+    try:
+        conn = sqlite3.connect("/etc/x-ui/x-ui.db")
+        row = conn.execute("SELECT SUM(up), SUM(down) FROM inbounds WHERE remark='CP-Tunnel'").fetchone()
+        conn.close()
+        if row and (row[0] is not None or row[1] is not None):
+            print(f"   3x-ui CP-Tunnel Inbound (Up/Dn) : {fmt_bytes(row[0] or 0)} / {fmt_bytes(row[1] or 0)}")
+    except Exception:
+        pass
+
+print(f"\nActive Streams : {d.get('active_streams', 0)} (Accepted: {d.get('accepted_streams', 0)})")
+print(f"Errors         : upstream={d.get('upstream_errors', 0)}, busy_reject={d.get('busy_rejections', 0)}")
+
+node_path = sys.argv[2]
+if os.path.exists(node_path):
+    cfg = json.load(open(node_path))
+    print("\n--- Ports & Panel Routes ---")
+    for key in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr", "DashboardAddr"):
+        if cfg.get(key):
+            print(f"  {key:14}: {cfg[key]}")
+    routes = cfg.get("InboundRoutes") or {}
+    if routes:
+        for p, target in routes.items():
+            print(f"  Route {p} -> {target if target else '(relay to exit)'}")
+    else:
+        print("  Routes        : (none)")
 PY
-    fi
     echo ""
 }
 
 watch_traffic() {
-    echo -e "${CYAN}Live Traffic Monitor (refresh every 2s — press Ctrl+C to stop)${NC}"
+    echo -e "${CYAN}Live 4-Way Traffic Monitor (every 2s — Ctrl+C to stop)${NC}"
     python3 - <<'PY'
 import json, subprocess, time, sys
 
@@ -111,33 +137,43 @@ def fmt_bytes(n):
         n /= 1024.0
     return f"{n:.2f} PB"
 
-prev_up = None
-prev_down = None
-prev_t = None
+def get_nic():
+    rx = tx = 0
+    with open("/proc/net/dev") as f:
+        for line in f.readlines()[2:]:
+            iface, rest = line.split(":", 1)
+            iface = iface.strip()
+            if iface == "lo" or iface.startswith(("docker", "veth", "br-")):
+                continue
+            cols = rest.split()
+            rx += int(cols[0])
+            tx += int(cols[8])
+    return rx, tx
 
+prev = None
 try:
     while True:
         try:
-            raw = subprocess.check_output(["/usr/local/bin/cptunnel", "status"], text=True, stderr=subprocess.DEVNULL)
-            d = json.loads(raw)
+            d = json.loads(subprocess.check_output(["/usr/local/bin/cptunnel", "status"], text=True, stderr=subprocess.DEVNULL))
         except Exception:
             d = {}
         now = time.time()
-        up = d.get("upload_body_bytes", 0)
-        down = d.get("download_body_bytes", 0)
+        up, dn = d.get("upload_body_bytes", 0), d.get("download_body_bytes", 0)
+        rx, tx = get_nic()
         active = d.get("active_streams", 0)
-        role = d.get("role", "?")
-        up_rate = 0.0
-        down_rate = 0.0
-        if prev_t is not None and now > prev_t:
-            dt = now - prev_t
-            up_rate = max(0.0, (up - prev_up) / dt)
-            down_rate = max(0.0, (down - prev_down) / dt)
-        prev_up, prev_down, prev_t = up, down, now
+        if prev:
+            dt = max(0.1, now - prev[0])
+            r_up = max(0.0, (up - prev[1]) / dt)
+            r_dn = max(0.0, (dn - prev[2]) / dt)
+            r_tx = max(0.0, (tx - prev[3]) / dt)
+            r_rx = max(0.0, (rx - prev[4]) / dt)
+        else:
+            r_up = r_dn = r_tx = r_rx = 0.0
+        prev = (now, up, dn, tx, rx)
         sys.stdout.write(
-            f"\r[{role}] Active: {active:<4} | "
-            f"Up: {fmt_bytes(up)} ({fmt_bytes(up_rate)}/s) | "
-            f"Down: {fmt_bytes(down)} ({fmt_bytes(down_rate)}/s)   "
+            f"\rStreams:{active:<3} | TunUp:{fmt_bytes(up)}({fmt_bytes(r_up)}/s) "
+            f"| TunDn:{fmt_bytes(dn)}({fmt_bytes(r_dn)}/s) "
+            f"| NIC_TX:{fmt_bytes(r_tx)}/s | NIC_RX:{fmt_bytes(r_rx)}/s   "
         )
         sys.stdout.flush()
         time.sleep(2)
@@ -149,164 +185,139 @@ PY
 restart_services() {
     local role
     role=$(get_role)
-    echo -e "${YELLOW}Restarting CP-Tunnel services...${NC}"
-    if [[ "$role" == "exit" ]]; then
-        systemctl restart cp-tunnel-core
-    fi
+    echo -e "${YELLOW}Restarting tunnel services...${NC}"
+    [[ "$role" == "exit" ]] && systemctl restart cp-tunnel-core
     systemctl restart cp-tunnel
     sleep 1
     echo -e "${GREEN}Done.${NC} cp-tunnel=$(svc_state cp-tunnel)"
 }
 
-start_stop_menu() {
+port_menu() {
     local role
     role=$(get_role)
-    echo "1) Start services"
-    echo "2) Stop services"
+    echo -e "\n${CYAN}--- Port & Route Management ---${NC}"
+    echo "1) Add panel port/route"
+    echo "2) Remove panel port/route"
+    echo "3) Change main tunnel port (Upload / Download / Backhaul)"
     echo "0) Back"
     read -rp "Choice: " ch
     case "$ch" in
         1)
-            [[ "$role" == "exit" ]] && systemctl start cp-tunnel-core
-            systemctl start cp-tunnel
-            echo -e "${GREEN}Started.${NC}"
+            read -rp "XHTTP path (empty = random /connect/<hex>): " path
+            [[ -z "$path" ]] && path="/connect/$(openssl rand -hex 8)"
+            if [[ "$role" == "exit" ]]; then
+                read -rp "Local panel port (default 19101): " lport
+                lport="${lport:-19101}"
+                "$CPTUNNEL_BIN" panel add "$path" "127.0.0.1:$lport"
+            else
+                "$CPTUNNEL_BIN" panel add "$path" -
+            fi
+            systemctl restart cp-tunnel
+            echo -e "${GREEN}Added $path and restarted cp-tunnel.${NC}"
             ;;
         2)
-            systemctl stop cp-tunnel
-            [[ "$role" == "exit" ]] && systemctl stop cp-tunnel-core
-            echo -e "${YELLOW}Stopped.${NC}"
-            ;;
-    esac
-}
-
-add_panel_route() {
-    local role path target
-    role=$(get_role)
-    read -rp "Enter XHTTP path (leave empty for random /connect/<hex>): " path
-    if [[ -z "$path" ]]; then
-        path="/connect/$(openssl rand -hex 8)"
-        echo -e "Generated path: ${BOLD}${path}${NC}"
-    fi
-    if [[ "$role" == "exit" ]]; then
-        read -rp "Enter local panel inbound address (default 127.0.0.1:19101): " target
-        target="${target:-127.0.0.1:19101}"
-        "$CPTUNNEL_BIN" panel add "$path" "$target"
-    else
-        "$CPTUNNEL_BIN" panel add "$path" -
-    fi
-    systemctl restart cp-tunnel
-    echo -e "${GREEN}Route added and cp-tunnel restarted.${NC}"
-    if [[ "$role" == "exit" ]]; then
-        echo -e "${CYAN}Remember to run the same path on the Iran (upload) server:${NC}"
-        echo -e "  sudo cptunnel panel add $path - && sudo systemctl restart cp-tunnel"
-    fi
-}
-
-remove_panel_route() {
-    if [[ ! -f "$NODE_JSON" ]]; then
-        echo "node.json not found."
-        return
-    fi
-    python3 - "$NODE_JSON" <<'PY'
+            python3 - "$NODE_JSON" <<'PY'
 import json, sys
-cfg = json.load(open(sys.argv[1]))
-routes = cfg.get("InboundRoutes") or {}
+routes = json.load(open(sys.argv[1])).get("InboundRoutes") or {}
 for i, (k, v) in enumerate(routes.items(), 1):
     print(f"{i}) {k} -> {v}")
 PY
-    read -rp "Enter exact path to remove (e.g. /connect/xxxx, or empty to cancel): " path
-    [[ -z "$path" ]] && return
-    python3 - "$NODE_JSON" "$path" <<'PY'
+            read -rp "Exact path to remove (or empty to cancel): " path
+            [[ -z "$path" ]] && return
+            python3 - "$NODE_JSON" "$path" <<'PY'
 import json, sys
-p, target = sys.argv[1], sys.argv[2]
-cfg = json.load(open(p))
+cfg = json.load(open(sys.argv[1]))
 routes = cfg.get("InboundRoutes") or {}
-if target in routes:
-    del routes[target]
+if sys.argv[2] in routes:
+    del routes[sys.argv[2]]
     cfg["InboundRoutes"] = routes
-    with open(p, "w") as f:
-        json.dump(cfg, f, indent=2)
-    print("Removed:", target)
+    json.dump(cfg, open(sys.argv[1], "w"), indent=2)
+    print("Removed:", sys.argv[2])
 else:
-    print("Path not found:", target)
+    print("Path not found.")
 PY
-    systemctl restart cp-tunnel
-    echo -e "${GREEN}cp-tunnel restarted.${NC}"
+            systemctl restart cp-tunnel
+            echo -e "${GREEN}Restarted cp-tunnel.${NC}"
+            ;;
+        3)
+            python3 - "$NODE_JSON" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+for k in ("PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr"):
+    if cfg.get(k):
+        print(f"  {k}: {cfg[k]}")
+PY
+            read -rp "Field name to change port (e.g. ListenAddr / PublicAddr / BackhaulAddr): " field
+            read -rp "New port number (1024-65535): " newport
+            [[ -z "$field" || -z "$newport" ]] && return
+            python3 - "$NODE_JSON" "$field" "$newport" <<'PY'
+import json, sys
+p, field, newport = sys.argv[1], sys.argv[2], sys.argv[3]
+cfg = json.load(open(p))
+val = cfg.get(field)
+if not val or ":" not in str(val):
+    print("Invalid or missing field:", field)
+    sys.exit(1)
+host = str(val).rsplit(":", 1)[0]
+cfg[field] = f"{host}:{newport}"
+json.dump(cfg, open(p, "w"), indent=2)
+print(f"Updated {field} -> {cfg[field]}")
+PY
+            systemctl restart cp-tunnel
+            echo -e "${GREEN}Port updated and cp-tunnel restarted. (Update the matching node/client if needed)${NC}"
+            ;;
+    esac
 }
 
 user_menu() {
     local role
     role=$(get_role)
     if [[ "$role" != "exit" ]]; then
-        echo -e "${YELLOW}User management is only available on the Foreign (exit) server.${NC}"
+        echo -e "${YELLOW}User management is only on the Foreign (exit) server.${NC}"
         return
     fi
-    echo "1) List users"
-    echo "2) Add user"
-    echo "3) Remove user"
-    echo "4) Get user VLESS link"
-    echo "5) Get user JSON config"
-    echo "0) Back"
+    echo "1) List users  2) Add user  3) Remove user  4) User VLESS link  5) User JSON  0) Back"
     read -rp "Choice: " ch
     case "$ch" in
         1) "$CPTUNNEL_BIN" user list ;;
-        2)
-            read -rp "Username: " u
-            [[ -n "$u" ]] && "$CPTUNNEL_BIN" user add "$u" && systemctl restart cp-tunnel-core && "$CPTUNNEL_BIN" user link "$u"
-            ;;
-        3)
-            read -rp "Username: " u
-            [[ -n "$u" ]] && "$CPTUNNEL_BIN" user remove "$u" && systemctl restart cp-tunnel-core
-            ;;
-        4)
-            read -rp "Username: " u
-            [[ -n "$u" ]] && "$CPTUNNEL_BIN" user link "$u"
-            ;;
-        5)
-            read -rp "Username: " u
-            [[ -n "$u" ]] && "$CPTUNNEL_BIN" user json "$u"
-            ;;
+        2) read -rp "Username: " u; [[ -n "$u" ]] && "$CPTUNNEL_BIN" user add "$u" && systemctl restart cp-tunnel-core && "$CPTUNNEL_BIN" user link "$u" ;;
+        3) read -rp "Username: " u; [[ -n "$u" ]] && "$CPTUNNEL_BIN" user remove "$u" && systemctl restart cp-tunnel-core ;;
+        4) read -rp "Username: " u; [[ -n "$u" ]] && "$CPTUNNEL_BIN" user link "$u" ;;
+        5) read -rp "Username: " u; [[ -n "$u" ]] && "$CPTUNNEL_BIN" user json "$u" ;;
     esac
-}
-
-check_ssl() {
-    if [[ -f /etc/cp-tunnel/public.pem ]]; then
-        echo -e "${CYAN}Active Tunnel Certificate (/etc/cp-tunnel/public.pem):${NC}"
-        openssl x509 -in /etc/cp-tunnel/public.pem -noout -subject -issuer -dates
-    else
-        echo "No /etc/cp-tunnel/public.pem found."
-    fi
 }
 
 main_menu() {
     while true; do
-        echo -e "\n${BOLD}${CYAN}╔══════════════════════════════════════╗${NC}"
-        echo -e "${BOLD}${CYAN}║     CP-Tunnel Easy Manager (cp-mgr)  ║${NC}"
-        echo -e "${BOLD}${CYAN}╚══════════════════════════════════════╝${NC}"
-        echo -e "Role: ${BOLD}$(get_role)${NC} | Service: ${BOLD}$(svc_state cp-tunnel)${NC}"
-        echo "1) Status & Traffic Summary (Upload / Download)"
-        echo "2) Live Traffic Monitor (Real-time)"
+        echo -e "\n${BOLD}${CYAN}=== CP-Tunnel Manager (cp-mgr) ===${NC}"
+        echo -e "Role: ${BOLD}$(get_role)${NC} | Status: ${BOLD}$(svc_state cp-tunnel)${NC}"
+        echo "1) Status & 4-Way Traffic"
+        echo "2) Live Traffic Monitor"
         echo "3) Restart Tunnel"
-        echo "4) Start / Stop Tunnel"
-        echo "5) Add Panel Route / Port"
-        echo "6) Remove Panel Route"
-        echo "7) Manage Tunnel Users (Exit node)"
-        echo "8) View Recent Logs"
-        echo "9) Check SSL Certificate"
-        echo "10) Open Built-in cptunnel Menu"
+        echo "4) Ports & Routes (Add / Remove / Change)"
+        echo "5) Users (Exit node)"
+        echo "6) View Logs"
+        echo "7) Start / Stop Service"
         echo "0) Exit"
-        read -rp "Select option: " opt
+        read -rp "Select: " opt
         case "$opt" in
             1) show_status ;;
             2) watch_traffic ;;
             3) restart_services ;;
-            4) start_stop_menu ;;
-            5) add_panel_route ;;
-            6) remove_panel_route ;;
-            7) user_menu ;;
-            8) journalctl -u cp-tunnel -n 40 --no-pager ;;
-            9) check_ssl ;;
-            10) "$CPTUNNEL_BIN" ;;
+            4) port_menu ;;
+            5) user_menu ;;
+            6) journalctl -u cp-tunnel -n 40 --no-pager ;;
+            7)
+                local role; role=$(get_role)
+                read -rp "1) Start  2) Stop: " s
+                if [[ "$s" == "1" ]]; then
+                    [[ "$role" == "exit" ]] && systemctl start cp-tunnel-core
+                    systemctl start cp-tunnel
+                elif [[ "$s" == "2" ]]; then
+                    systemctl stop cp-tunnel
+                    [[ "$role" == "exit" ]] && systemctl stop cp-tunnel-core
+                fi
+                ;;
             0) exit 0 ;;
             *) echo -e "${RED}Invalid option${NC}" ;;
         esac

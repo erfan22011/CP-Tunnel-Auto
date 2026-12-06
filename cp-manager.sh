@@ -279,6 +279,12 @@ if not val or ":" not in str(val):
 new_cfg = json.loads(json.dumps(old_cfg))
 host = str(val).rsplit(":", 1)[0]
 new_cfg[field] = f"{host}:{newport}"
+if field == "PublicListen":
+    paired = "Download" if new_cfg.get("Role") == "exit" else "Upload"
+    if new_cfg.get(paired) and ":" in str(new_cfg[paired]):
+        new_cfg[paired] = f"{str(new_cfg[paired]).rsplit(':', 1)[0]}:{newport}"
+elif field == "BackListen" and new_cfg.get("Backhaul") and ":" in str(new_cfg["Backhaul"]):
+    new_cfg["Backhaul"] = f"{str(new_cfg['Backhaul']).rsplit(':', 1)[0]}:{newport}"
 
 def atomic_write(data):
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=os.path.dirname(p))
@@ -311,10 +317,10 @@ user_menu() {
     read -rp "Choice: " ch
     case "$ch" in
         1) "$CPTUNNEL_BIN" user list ;;
-        2) read -rp "Username: " u; [[ -n "$u" ]] && "$CPTUNNEL_BIN" user add "$u" && systemctl restart cp-tunnel-core && "$CPTUNNEL_BIN" user link "$u" ;;
-        3) read -rp "Username: " u; [[ -n "$u" ]] && "$CPTUNNEL_BIN" user remove "$u" && systemctl restart cp-tunnel-core ;;
-        4) read -rp "Username: " u; [[ -n "$u" ]] && "$CPTUNNEL_BIN" user link "$u" ;;
-        5) read -rp "Username: " u; [[ -n "$u" ]] && "$CPTUNNEL_BIN" user json "$u" ;;
+        2) read -rp "Username: " u; [[ "$u" =~ ^[A-Za-z0-9._-]{1,32}$ ]] && "$CPTUNNEL_BIN" user add "$u" && systemctl restart cp-tunnel-core && "$CPTUNNEL_BIN" user link "$u" || echo -e "${RED}Invalid username.${NC}" ;;
+        3) read -rp "Username: " u; [[ "$u" =~ ^[A-Za-z0-9._-]{1,32}$ ]] && "$CPTUNNEL_BIN" user remove "$u" && systemctl restart cp-tunnel-core || echo -e "${RED}Invalid username.${NC}" ;;
+        4) read -rp "Username: " u; [[ "$u" =~ ^[A-Za-z0-9._-]{1,32}$ ]] && "$CPTUNNEL_BIN" user link "$u" || echo -e "${RED}Invalid username.${NC}" ;;
+        5) read -rp "Username: " u; [[ "$u" =~ ^[A-Za-z0-9._-]{1,32}$ ]] && "$CPTUNNEL_BIN" user json "$u" || echo -e "${RED}Invalid username.${NC}" ;;
     esac
 }
 

@@ -11,9 +11,22 @@ RAW_BASE="https://raw.githubusercontent.com/$REPO_SELF/main"
 
 [[ $(id -u) -eq 0 ]] || { echo "Please run as root (sudo bash auto-install.sh)"; exit 1; }
 
+TMP_DIRS=()
+cleanup_tmp() {
+    for d in "${TMP_DIRS[@]:-}"; do
+        [[ -n "$d" && -d "$d" ]] && rm -rf -- "$d"
+    done
+}
+trap cleanup_tmp EXIT
+
 validate_port() {
     local p="$1"
     [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || { echo "Invalid port: $p" >&2; exit 1; }
+}
+
+validate_domain() {
+    local d="$1"
+    [[ "$d" =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || { echo "Invalid domain: $d" >&2; exit 1; }
 }
 
 install_mgr() {
@@ -39,6 +52,7 @@ download_verified_release() {
         command -v "$tool" >/dev/null || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$tool"; }
     done
     tmp=$(mktemp -d)
+    TMP_DIRS+=("$tmp")
     base="https://github.com/$REPO_SELF/releases/download/$VERSION"
     asset="cp-tunnel-linux-$arch.tar.gz"
     for f in release-public.pem SHA256SUMS SHA256SUMS.sig "$asset"; do
@@ -104,6 +118,9 @@ After=network.target cp-tunnel.service
 ExecStart=/usr/bin/python3 /usr/local/bin/cp-dash-proxy
 PrivateTmp=yes
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
 Restart=on-failure
 RestartSec=3
 
@@ -203,8 +220,8 @@ read -rp "Select option [1-4]: " choice
 
 case "$choice" in
     1)
-        read -rp "Iran domain (e.g. irtn.example.com): " up_dom
-        read -rp "Foreign domain (e.g. skytun.example.com): " dn_dom
+        read -rp "Iran domain (e.g. irtn.example.com): " up_dom; validate_domain "$up_dom"
+        read -rp "Foreign domain (e.g. skytun.example.com): " dn_dom; validate_domain "$dn_dom"
         p_up=$(pick_random_port)
         p_dn=$(pick_random_port)
         p_bh=$(pick_random_port)
@@ -225,6 +242,7 @@ case "$choice" in
         read -rp "Path to role folder [$role_dir]: " in_dir
         role_dir="${in_dir:-$role_dir}"
         read -rp "Domain for this server (to issue/use Let's Encrypt cert): " dom
+        validate_domain "$dom"
         issue_cert_if_needed "$dom"
         bin_dir=$(download_verified_release)
         bash "$bin_dir/install.sh" "$role_dir" "/etc/letsencrypt/live/$dom/fullchain.pem" "/etc/letsencrypt/live/$dom/privkey.pem"

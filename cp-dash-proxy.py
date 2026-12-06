@@ -15,6 +15,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 
@@ -26,6 +27,8 @@ LISTEN_HOST = "127.0.0.1"
 LISTEN_PORT = 19088
 
 _iran_cache = {"ts": 0.0, "data": None}
+_iran_lock = threading.Lock()
+_node_lock = threading.Lock()
 
 DASHBOARD_HTML = """<!doctype html>
 <html dir="rtl" lang="fa" data-theme="dark">
@@ -483,35 +486,36 @@ def is_port_free(port):
 
 
 def get_iran_status():
-    now = time.time()
-    if _iran_cache["data"] is not None and (now - _iran_cache["ts"]) < 3.0:
-        return _iran_cache["data"]
-    if not os.path.exists(CONFIG_PATH):
-        return {"error": "iran_monitor.json not configured"}
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-        out = subprocess.check_output(
-            [
-                "ssh",
-                "-i", cfg.get("key", "/etc/cp-tunnel/iran_stats_ed25519"),
-                "-p", str(cfg.get("port", 22)),
-                "-o", "BatchMode=yes",
-                "-o", "StrictHostKeyChecking=accept-new",
-                "-o", "UserKnownHostsFile=/etc/cp-tunnel/iran_known_hosts",
-                "-o", "ConnectTimeout=4",
-                f"{cfg.get('user', 'antigravity')}@{cfg['host']}",
-            ],
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=6,
-        )
-        data = json.loads(out.strip())
-        _iran_cache["ts"] = now
-        _iran_cache["data"] = data
-        return data
-    except Exception as exc:
-        return {"error": str(exc)}
+    with _iran_lock:
+        now = time.time()
+        if _iran_cache["data"] is not None and (now - _iran_cache["ts"]) < 3.0:
+            return _iran_cache["data"]
+        if not os.path.exists(CONFIG_PATH):
+            return {"error": "iran_monitor.json not configured"}
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            out = subprocess.check_output(
+                [
+                    "ssh",
+                    "-i", cfg.get("key", "/etc/cp-tunnel/iran_stats_ed25519"),
+                    "-p", str(cfg.get("port", 22)),
+                    "-o", "BatchMode=yes",
+                    "-o", "StrictHostKeyChecking=accept-new",
+                    "-o", "UserKnownHostsFile=/etc/cp-tunnel/iran_known_hosts",
+                    "-o", "ConnectTimeout=4",
+                    f"{cfg.get('user', 'antigravity')}@{cfg['host']}",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=6,
+            )
+            data = json.loads(out.strip())
+            _iran_cache["ts"] = now
+            _iran_cache["data"] = data
+            return data
+        except Exception as exc:
+            return {"error": str(exc)}
 
 
 def get_xui_stats():
@@ -552,6 +556,8 @@ def valid_port(val):
 
 
 class DashProxyHandler(BaseHTTPRequestHandler):
+    timeout = 15
+
     def log_message(self, format, *args):
         return
 
@@ -626,7 +632,7 @@ class DashProxyHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_POST(self):
-        if self.headers.get("X-Requested-With") != "fetch":
+        if self.headers.get("X-Requested-With") != "fetch" or self.headers.get("Sec-Fetch-Site") == "cross-site":
             return self.send_json({"error": "CSRF check failed"}, 403)
 
         route = self.path.split("?")[0]
@@ -650,51 +656,67 @@ class DashProxyHandler(BaseHTTPRequestHandler):
                 port = str(data.get("port") or "19101")
                 if not valid_path(path) or not valid_port(port):
                     return self.send_json({"error": "Invalid path or port"}, 400)
-                subprocess.check_call([CPTUNNEL_BIN, "panel", "add", path, f"127.0.0.1:{port}"])
-                subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
+                with _node_lock:
+                    old_cfg = get_node_cfg()
+                    subprocess.check_call([CPTUNNEL_BIN, "panel", "add", path, f"127.0.0.1:{port}"])
+                    try:
+                        subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
+                    except Exception as exc:
+                        atomic_write_json(NODE_JSON, old_cfg)
+                        subprocess.call(["systemctl", "restart", "cp-tunnel"])
+                        return self.send_json({"error": f"Restart failed, rolled back: {exc}"}, 500)
                 return self.send_json({"message": f"Added {path} -> 127.0.0.1:{port} & restarted cp-tunnel."})
 
             if route == "/api/route/remove":
                 path = data.get("path", "")
                 if not valid_path(path):
                     return self.send_json({"error": "Invalid path"}, 400)
-                cfg = get_node_cfg()
-                routes = cfg.get("InboundRoutes") or {}
-                if path not in routes:
-                    return self.send_json({"error": "Route not found"}, 404)
-                old_cfg = json.loads(json.dumps(cfg))
-                del routes[path]
-                cfg["InboundRoutes"] = routes
-                atomic_write_json(NODE_JSON, cfg)
-                try:
-                    subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
-                except Exception as exc:
-                    atomic_write_json(NODE_JSON, old_cfg)
-                    subprocess.call(["systemctl", "restart", "cp-tunnel"])
-                    return self.send_json({"error": f"Restart failed, rolled back: {exc}"}, 500)
+                with _node_lock:
+                    cfg = get_node_cfg()
+                    routes = cfg.get("InboundRoutes") or {}
+                    if path not in routes:
+                        return self.send_json({"error": "Route not found"}, 404)
+                    old_cfg = json.loads(json.dumps(cfg))
+                    del routes[path]
+                    cfg["InboundRoutes"] = routes
+                    atomic_write_json(NODE_JSON, cfg)
+                    try:
+                        subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
+                    except Exception as exc:
+                        atomic_write_json(NODE_JSON, old_cfg)
+                        subprocess.call(["systemctl", "restart", "cp-tunnel"])
+                        return self.send_json({"error": f"Restart failed, rolled back: {exc}"}, 500)
                 return self.send_json({"message": f"Removed {path} & restarted cp-tunnel."})
 
             if route == "/api/port/change":
                 field = data.get("field", "")
                 port = str(data.get("port", ""))
-                if field not in ("PublicListen", "BackListen", "Upload", "Download", "Backhaul", "PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr") or not valid_port(port):
+                allowed_fields = ("PublicListen", "BackListen", "Upload", "Download", "Backhaul", "PublicAddr", "UploadAddr", "DownloadAddr", "BackhaulAddr", "ListenAddr")
+                if field not in allowed_fields or not valid_port(port):
                     return self.send_json({"error": "Invalid field or port"}, 400)
                 if not is_port_free(port):
                     return self.send_json({"error": f"Port {port} is already in use"}, 409)
-                cfg = get_node_cfg()
-                val = cfg.get(field)
-                if not val or ":" not in str(val):
-                    return self.send_json({"error": f"{field} not present in node.json"}, 400)
-                old_cfg = json.loads(json.dumps(cfg))
-                host = str(val).rsplit(":", 1)[0]
-                cfg[field] = f"{host}:{port}"
-                atomic_write_json(NODE_JSON, cfg)
-                try:
-                    subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
-                except Exception as exc:
-                    atomic_write_json(NODE_JSON, old_cfg)
-                    subprocess.call(["systemctl", "restart", "cp-tunnel"])
-                    return self.send_json({"error": f"Restart failed, rolled back: {exc}"}, 500)
+                with _node_lock:
+                    cfg = get_node_cfg()
+                    val = cfg.get(field)
+                    if not val or ":" not in str(val):
+                        return self.send_json({"error": f"{field} not present in node.json"}, 400)
+                    old_cfg = json.loads(json.dumps(cfg))
+                    host = str(val).rsplit(":", 1)[0]
+                    cfg[field] = f"{host}:{port}"
+                    if field == "PublicListen":
+                        paired = "Download" if cfg.get("Role") == "exit" else "Upload"
+                        if cfg.get(paired) and ":" in str(cfg[paired]):
+                            cfg[paired] = f"{str(cfg[paired]).rsplit(':', 1)[0]}:{port}"
+                    elif field == "BackListen" and cfg.get("Backhaul") and ":" in str(cfg["Backhaul"]):
+                        cfg["Backhaul"] = f"{str(cfg['Backhaul']).rsplit(':', 1)[0]}:{port}"
+                    atomic_write_json(NODE_JSON, cfg)
+                    try:
+                        subprocess.check_call(["systemctl", "restart", "cp-tunnel"])
+                    except Exception as exc:
+                        atomic_write_json(NODE_JSON, old_cfg)
+                        subprocess.call(["systemctl", "restart", "cp-tunnel"])
+                        return self.send_json({"error": f"Restart failed, rolled back: {exc}"}, 500)
                 return self.send_json({"message": f"Updated {field} -> {cfg[field]} & restarted cp-tunnel."})
 
             if route == "/api/users/add":
@@ -735,6 +757,11 @@ class DashProxyHandler(BaseHTTPRequestHandler):
             return self.send_json({"error": str(exc)}, 500)
 
 
+class DashServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 if __name__ == "__main__":
-    server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), DashProxyHandler)
+    server = DashServer((LISTEN_HOST, LISTEN_PORT), DashProxyHandler)
     server.serve_forever()

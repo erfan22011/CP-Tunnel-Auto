@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """
-Unified Web Dashboard & Management Proxy for CP-Tunnel (127.0.0.1:19080 -> 127.0.0.1:19088):
-- Removes upstream branding links from HTML.
-- Exposes /iran-status (via restricted SSH key) and /api/* endpoints for full cp-mgr control:
-  service start/stop/restart, 3x-ui CP-Tunnel stats, port/route add/remove/change,
-  cptunnel user management, and service logs.
-- Injects clean Persian management panels into the web UI.
+CP-Tunnel Unified Web Dashboard & Management Proxy (127.0.0.1:19080 -> 127.0.0.1:19088)
+- Serves a modern, lightweight, zero-CDN Persian RTL dashboard on /.
+- Proxies /status and /profiles to cptunnel's local dashboard (127.0.0.1:19080).
+- Provides /iran-status (restricted SSH) and /api/* management endpoints.
 """
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,160 +25,344 @@ LISTEN_PORT = 19088
 
 _iran_cache = {"ts": 0.0, "data": None}
 
-INJECT_HTML = """
-<div id="iran-box" class="flow" style="margin-top:14px;background:#163042">
-  <div>آپلود سرور ایران<strong dir="ltr" id="ir-up">—</strong></div>
-  <div>دانلود سرور ایران<strong dir="ltr" id="ir-down">—</strong></div>
-</div>
-<small id="ir-meta" style="display:block;margin-top:6px">در حال دریافت آمار سرور ایران…</small>
-
-<div id="xui-box" class="cards" style="margin-top:12px">
-  <article>آپلود واقعی پنل (3x-ui)<b dir="ltr" id="xui-up">—</b></article>
-  <article>دانلود واقعی پنل (3x-ui)<b dir="ltr" id="xui-dn">—</b></article>
-</div>
-
-<section id="mgr-sec">
-  <h2>مدیریت تانل و سرویس‌ها</h2>
-  <div class="row" style="justify-content:flex-start;margin-bottom:12px">
-    <button type="button" onclick="svcAction('restart')">ری‌استارت تانل</button>
-    <button type="button" onclick="svcAction('start')" style="background:#236b3b">استارت</button>
-    <button type="button" onclick="svcAction('stop')" style="background:#9b2c2c">توقف</button>
-    <button type="button" onclick="loadLogs()" style="background:#3a4f5c">نمایش لاگ</button>
-  </div>
-  <pre id="mgr-out" dir="ltr" style="display:none;background:#101c1a;color:#c8f7dc;padding:12px;border-radius:10px;overflow:auto;max-height:240px;font-size:12px"></pre>
-</section>
-
-<section id="port-sec">
-  <h2>مدیریت پورت‌ها و مسیرها</h2>
-  <div id="port-list" dir="ltr" style="font:13px monospace;margin-bottom:12px;background:#f7faf8;padding:10px;border-radius:8px">در حال بارگذاری…</div>
-  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px">
-    <div>
-      <label>افزودن مسیر/پورت پنل<input id="add-path" dir="ltr" placeholder="/connect/custom (خالی = رندوم)"></label>
-      <label>پورت محلی پنل<input id="add-lport" dir="ltr" value="19101"></label>
-      <button type="button" onclick="addRoute()">افزودن مسیر</button>
+DASHBOARD_HTML = """<!doctype html>
+<html dir="rtl" lang="fa">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CP-Tunnel | پنل مدیریت تانل</title>
+<style>
+:root{
+  --bg:#0b1215;--panel:#111c21;--panel2:#15242b;--border:#20353e;
+  --text:#e6f1ef;--muted:#8aa6a0;--accent:#10b981;--accent2:#38bdf8;
+  --danger:#ef4444;--warn:#f59e0b;--radius:14px;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.7 Tahoma,system-ui,-apple-system,sans-serif}
+.wrap{max-width:1140px;margin:auto;padding:20px 16px 48px}
+header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;
+  padding:14px 20px;background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:17px;letter-spacing:.3px}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 0 rgba(16,185,129,.7);animation:pulse 2s infinite}
+.dot.off{background:var(--danger);animation:none}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.7)}70%{box-shadow:0 0 0 8px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
+.badge{font-size:12px;padding:4px 10px;border-radius:999px;background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
+.grid{display:grid;gap:14px}
+.g2{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.g3{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius);padding:18px}
+.card h2{margin:0 0 12px;font-size:15px;color:var(--text);display:flex;align-items:center;justify-content:space-between}
+.hero{background:linear-gradient(135deg,#0f2924 0%,#102029 100%);border-color:#1e4a40}
+.hero.iran{background:linear-gradient(135deg,#102336 0%,#111c28 100%);border-color:#1f4263}
+.stat-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.stat-lbl{font-size:12px;color:var(--muted)}
+.stat-val{font:700 24px/1.3 ui-monospace,SFMono-Regular,Consolas,monospace;color:#a7f3d0;margin-top:4px;direction:ltr;text-align:right}
+.iran .stat-val{color:#bae6fd}
+.mini{background:var(--panel2);border:1px solid var(--border);border-radius:11px;padding:12px 14px}
+.mini b{display:block;font:700 20px ui-monospace,monospace;margin-top:4px;direction:ltr;text-align:right}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+input,select,textarea{width:100%;padding:9px 11px;border-radius:9px;border:1px solid var(--border);
+  background:var(--bg);color:var(--text);font:13px ui-monospace,monospace;margin-bottom:10px;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--accent)}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
+button{border:0;border-radius:9px;padding:9px 15px;font:600 13px Tahoma,sans-serif;cursor:pointer;
+  background:var(--accent);color:#042419;transition:opacity .15s,transform .1s}
+button:hover{opacity:.9}button:active{transform:scale(.98)}
+button.sec{background:var(--panel2);color:var(--text);border:1px solid var(--border)}
+button.warn{background:var(--warn);color:#1f1300}
+button.danger{background:var(--danger);color:#fff}
+button.sm{padding:5px 10px;font-size:12px}
+.list-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;
+  border-radius:9px;background:var(--panel2);border:1px solid var(--border);margin-bottom:8px;flex-wrap:wrap}
+.mono{font-family:ui-monospace,monospace;direction:ltr}
+pre{background:#070c0e;border:1px solid var(--border);color:#a7f3d0;padding:12px;border-radius:10px;
+  overflow:auto;max-height:260px;font:12px/1.5 ui-monospace,monospace;direction:ltr;margin:10px 0 0}
+.toast{position:fixed;bottom:20px;left:20px;background:#132a24;border:1px solid var(--accent);color:#d1fae5;
+  padding:10px 16px;border-radius:10px;font-size:13px;z-index:99;display:none;box-shadow:0 8px 24px rgba(0,0,0,.4)}
+.muted{font-size:12px;color:var(--muted)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand"><span id="dot" class="dot"></span><span>CP-Tunnel</span><span id="role-badge" class="badge">گره خروجی</span></div>
+    <div class="btns" style="align-items:center">
+      <span id="state" class="badge">در حال اتصال…</span>
+      <span id="updated" class="badge">—</span>
     </div>
-    <div>
-      <label>تغییر پورت اصلی تانل<select id="chg-field" dir="ltr"><option value="DownloadAddr">DownloadAddr</option><option value="BackhaulAddr">BackhaulAddr</option><option value="PublicAddr">PublicAddr</option><option value="ListenAddr">ListenAddr</option></select></label>
-      <label>پورت جدید<input id="chg-port" dir="ltr" placeholder="مثلاً 35123"></label>
-      <button type="button" onclick="changePort()">تغییر پورت</button>
+  </header>
+
+  <div class="grid g2" style="margin-bottom:14px">
+    <div class="card hero">
+      <h2><span>سرور خارج (Exit)</span><span class="badge mono" id="ex-streams">0 فعال</span></h2>
+      <div class="stat-row">
+        <div><div class="stat-lbl">آپلود تانل (خام)</div><div class="stat-val" id="ex-up">—</div></div>
+        <div><div class="stat-lbl">دانلود مستقیم (خام)</div><div class="stat-val" id="ex-dn">—</div></div>
+      </div>
+      <div class="muted" style="margin-top:10px" id="ex-meta">پذیرش کل: — | خطا: — | ردشده: —</div>
+    </div>
+
+    <div class="card hero iran">
+      <h2><span>سرور ایران (Upload)</span><span class="badge mono" id="ir-streams">0 فعال</span></h2>
+      <div class="stat-row">
+        <div><div class="stat-lbl">آپلود ایران به خارج</div><div class="stat-val" id="ir-up">—</div></div>
+        <div><div class="stat-lbl">دانلود از مسیر ایران</div><div class="stat-val" id="ir-dn">—</div></div>
+      </div>
+      <div class="muted" style="margin-top:10px" id="ir-meta">در حال بررسی اتصال سرور ایران…</div>
     </div>
   </div>
-</section>
 
-<section id="usr-sec">
-  <h2>مدیریت کاربران داخلی تانل</h2>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
-    <input id="new-user" dir="ltr" placeholder="نام کاربر جدید" style="max-width:240px;margin:0">
-    <button type="button" onclick="addUser()">ساخت کاربر</button>
-    <button type="button" onclick="loadUsers()" style="background:#3a4f5c">بروزرسانی لیست</button>
+  <div class="grid g3" style="margin-bottom:14px">
+    <div class="mini"><span class="stat-lbl">آپلود خالص پنل (3x-ui)</span><b id="xui-up">—</b></div>
+    <div class="mini"><span class="stat-lbl">دانلود خالص پنل (3x-ui)</span><b id="xui-dn">—</b></div>
+    <div class="mini"><span class="stat-lbl">کنترل سریع سرویس</span>
+      <div class="btns" style="margin-top:8px">
+        <button class="sm" onclick="svc('restart')">ری‌استارت</button>
+        <button class="sm sec" onclick="svc('start')">استارت</button>
+        <button class="sm danger" onclick="svc('stop')">توقف</button>
+        <button class="sm sec" onclick="loadLogs()">لاگ</button>
+      </div>
+    </div>
   </div>
-  <div id="user-list"></div>
-</section>
-"""
 
-INJECT_JS = """
+  <div class="card" id="log-card" style="display:none;margin-bottom:14px">
+    <h2><span>خروجی دستورات و لاگ سرویس</span><button class="sm sec" onclick="document.getElementById('log-card').style.display='none'">بستن</button></h2>
+    <pre id="out-box"></pre>
+  </div>
+
+  <div class="grid g2">
+    <div class="card">
+      <h2><span>مدیریت پورت‌ها و مسیرها</span></h2>
+      <div id="port-list" style="margin-bottom:12px"></div>
+      <div class="grid g2">
+        <div>
+          <label>مسیر XHTTP جدید (خالی = رندوم)</label>
+          <input id="add-path" class="mono" placeholder="/connect/custom">
+          <label>پورت محلی پنل (127.0.0.1)</label>
+          <input id="add-lport" class="mono" value="19101">
+          <button onclick="addRoute()">افزودن مسیر</button>
+        </div>
+        <div>
+          <label>فیلد پورت اصلی</label>
+          <select id="chg-field" class="mono">
+            <option value="DownloadAddr">DownloadAddr</option>
+            <option value="BackhaulAddr">BackhaulAddr</option>
+            <option value="PublicAddr">PublicAddr</option>
+            <option value="ListenAddr">ListenAddr</option>
+          </select>
+          <label>شماره پورت جدید</label>
+          <input id="chg-port" class="mono" placeholder="مثلاً 35123">
+          <button class="warn" onclick="changePort()">تغییر پورت</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span>ساخت لینک برای اینباند پنل</span></h2>
+      <form id="export">
+        <label>مسیر اینباند</label>
+        <select id="path" class="mono" required></select>
+        <label>UUID کاربر (از پنل 3x-ui)</label>
+        <input id="uuid" class="mono" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" required autocomplete="off"
+               pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}">
+        <button type="submit">تولید لینک VLESS</button>
+      </form>
+      <div id="result" style="display:none;margin-top:12px">
+        <textarea id="uri" class="mono" rows="3" readonly></textarea>
+        <button class="sec" type="button" onclick="copyText('uri')">کپی لینک</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <h2><span>کاربران داخلی CP-Tunnel</span><button class="sm sec" onclick="loadUsers()">بروزرسانی</button></h2>
+    <div class="btns" style="margin-bottom:12px;align-items:center">
+      <input id="new-user" class="mono" placeholder="نام کاربر جدید" style="max-width:240px;margin:0">
+      <button onclick="addUser()">ساخت کاربر</button>
+    </div>
+    <div id="user-list"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
 <script>
-(function(){
-  function fmtB(n){let i=0;while(n>=1024&&i<4){i++;n/=1024}return n.toFixed(i?1:0)+' '+['B','KiB','MiB','GiB','TiB'][i]}
-  async function api(url,body){
-    const opt=body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'};
-    const r=await fetch(url,opt);
-    return r.json();
-  }
-  function showOut(txt){
-    const p=document.getElementById('mgr-out');
-    p.style.display='block';
-    p.textContent=txt;
-  }
-  async function tickExtra(){
-    try{
-      const d=await api('/iran-status');
-      if(!d.error){
-        document.getElementById('ir-up').textContent=fmtB(d.upload_body_bytes||0);
-        document.getElementById('ir-down').textContent=fmtB(d.download_body_bytes||0);
-        document.getElementById('ir-meta').textContent='● سرور ایران متصل | جریان فعال: '+(d.active_streams||0)+' | کل پذیرش: '+(d.accepted_streams||0);
-      }else{
-        document.getElementById('ir-meta').textContent='آمار سرور ایران در دسترس نیست';
-      }
-    }catch{document.getElementById('ir-meta').textContent='آمار سرور ایران در دسترس نیست';}
-    try{
-      const x=await api('/api/xui-stats');
-      document.getElementById('xui-up').textContent=fmtB(x.up||0);
-      document.getElementById('xui-dn').textContent=fmtB(x.down||0);
-    }catch{}
-    setTimeout(tickExtra,4000);
-  }
-  window.loadPorts=async function(){
-    const d=await api('/api/ports');
-    const lines=[];
-    for(const [k,v] of Object.entries(d.addrs||{}))lines.push(k+': '+v);
-    let html=lines.map(l=>'<div>'+l+'</div>').join('');
-    const routes=d.routes||{};
-    for(const [p,t] of Object.entries(routes)){
-      html+='<div style="margin-top:6px">Route: <b>'+p+'</b> → '+(t||'relay')+' <button type="button" style="padding:3px 8px;background:#9b2c2c;font-size:12px" onclick="delRoute(\\''+p+'\\')">حذف</button></div>';
+const el = id => document.getElementById(id);
+let profile = null;
+
+function fmtB(n){
+  n = Number(n || 0);
+  const u = ['B','KiB','MiB','GiB','TiB'];
+  let i = 0;
+  while(n >= 1024 && i < u.length - 1){ n /= 1024; i++; }
+  return n.toFixed(i ? 2 : 0) + ' ' + u[i];
+}
+function toast(msg){
+  const t = el('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => t.style.display = 'none', 3200);
+}
+function showOut(txt){
+  el('log-card').style.display = 'block';
+  el('out-box').textContent = txt;
+}
+async function api(url, body){
+  const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {cache:'no-store'};
+  const r = await fetch(url, opt);
+  return r.json();
+}
+function copyText(id){
+  const v = el(id).value || el(id).textContent;
+  navigator.clipboard.writeText(v).then(() => toast('کپی شد.')).catch(() => { el(id).select(); document.execCommand('copy'); toast('کپی شد.'); });
+}
+
+async function tick(){
+  try{
+    const d = await api('/status');
+    el('dot').className = 'dot';
+    el('state').textContent = 'آنلاین';
+    el('role-badge').textContent = d.role === 'upload' ? 'گره ایران (Upload)' : 'گره خارج (Exit)';
+    el('ex-up').textContent = fmtB(d.upload_body_bytes);
+    el('ex-dn').textContent = fmtB(d.download_body_bytes);
+    el('ex-streams').textContent = (d.active_streams || 0) + ' فعال';
+    el('ex-meta').textContent = `پذیرش کل: ${d.accepted_streams||0} | خطا: ${d.upstream_errors||0} | ردشده: ${d.busy_rejections||0}`;
+    el('updated').textContent = new Date().toLocaleTimeString('fa-IR');
+    if(!profile){
+      const p = await api('/profiles');
+      const sel = el('path');
+      sel.innerHTML = '';
+      (p.paths || []).sort().forEach(path => sel.add(new Option(path, path)));
+      profile = p;
     }
-    document.getElementById('port-list').innerHTML=html||'بدون مسیر';
-  };
-  window.svcAction=async function(act){
-    const d=await api('/api/service',{action:act});
-    showOut(d.message||JSON.stringify(d));
-  };
-  window.loadLogs=async function(){
-    const d=await api('/api/logs');
-    showOut(d.logs||'');
-  };
-  window.addRoute=async function(){
-    const path=document.getElementById('add-path').value.trim();
-    const port=document.getElementById('add-lport').value.trim();
-    const d=await api('/api/route/add',{path,port});
-    showOut(d.message||JSON.stringify(d));
-    loadPorts();
-  };
-  window.delRoute=async function(path){
-    if(!confirm('حذف مسیر '+path+'؟'))return;
-    const d=await api('/api/route/remove',{path});
-    showOut(d.message||JSON.stringify(d));
-    loadPorts();
-  };
-  window.changePort=async function(){
-    const field=document.getElementById('chg-field').value;
-    const port=document.getElementById('chg-port').value.trim();
-    const d=await api('/api/port/change',{field,port});
-    showOut(d.message||JSON.stringify(d));
-    loadPorts();
-  };
-  window.loadUsers=async function(){
-    const d=await api('/api/users');
-    const el=document.getElementById('user-list');
-    el.innerHTML=(d.users||[]).map(u=>'<div class="row" style="padding:6px 0;border-bottom:1px solid #eee"><b dir="ltr">'+u+'</b><div style="display:flex;gap:6px"><button type="button" style="padding:4px 10px" onclick="userLink(\\''+u+'\\')">لینک</button><button type="button" style="padding:4px 10px;background:#3a4f5c" onclick="userJson(\\''+u+'\\')">JSON</button><button type="button" style="padding:4px 10px;background:#9b2c2c" onclick="delUser(\\''+u+'\\')">حذف</button></div></div>').join('')||'کاربری وجود ندارد';
-  };
-  window.addUser=async function(){
-    const name=document.getElementById('new-user').value.trim();
-    if(!name)return;
-    const d=await api('/api/users/add',{name});
-    showOut(d.link||d.message||JSON.stringify(d));
-    document.getElementById('new-user').value='';
-    loadUsers();
-  };
-  window.delUser=async function(name){
-    if(!confirm('حذف کاربر '+name+'؟'))return;
-    const d=await api('/api/users/remove',{name});
-    showOut(d.message||JSON.stringify(d));
-    loadUsers();
-  };
-  window.userLink=async function(name){
-    const d=await api('/api/users/link',{name});
-    showOut(d.link||d.error||'');
-  };
-  window.userJson=async function(name){
-    const d=await api('/api/users/json',{name});
-    showOut(d.json||d.error||'');
-  };
-  tickExtra();
+  }catch{
+    el('dot').className = 'dot off';
+    el('state').textContent = 'قطع';
+  }
+  try{
+    const ir = await api('/iran-status');
+    if(!ir.error){
+      el('ir-up').textContent = fmtB(ir.upload_body_bytes);
+      el('ir-dn').textContent = fmtB(ir.download_body_bytes);
+      el('ir-streams').textContent = (ir.active_streams || 0) + ' فعال';
+      el('ir-meta').textContent = `متصل | پذیرش کل: ${ir.accepted_streams||0} | خطا: ${ir.upstream_errors||0}`;
+    }else{
+      el('ir-meta').textContent = 'آمار سرور ایران در دسترس نیست';
+    }
+  }catch{ el('ir-meta').textContent = 'آمار سرور ایران در دسترس نیست'; }
+  try{
+    const x = await api('/api/xui-stats');
+    el('xui-up').textContent = fmtB(x.up);
+    el('xui-dn').textContent = fmtB(x.down);
+  }catch{}
+}
+
+async function loadPorts(){
+  const d = await api('/api/ports');
+  let html = '';
+  for(const [k,v] of Object.entries(d.addrs || {})){
+    html += `<div class="list-item"><span class="mono">${k}</span><span class="mono">${v}</span></div>`;
+  }
+  for(const [p,t] of Object.entries(d.routes || {})){
+    html += `<div class="list-item"><span class="mono">${p} → ${t||'relay'}</span><button class="sm danger" onclick="delRoute('${p}')">حذف</button></div>`;
+  }
+  el('port-list').innerHTML = html || '<div class="muted">مسیری ثبت نشده است</div>';
+}
+
+async function svc(action){
+  const d = await api('/api/service', {action});
+  toast(d.message || d.error || 'انجام شد');
+  setTimeout(tick, 1200);
+}
+async function loadLogs(){
+  const d = await api('/api/logs');
+  showOut(d.logs || 'لاگی یافت نشد');
+}
+async function addRoute(){
+  const path = el('add-path').value.trim();
+  const port = el('add-lport').value.trim();
+  const d = await api('/api/route/add', {path, port});
+  toast(d.message || d.error);
+  el('add-path').value = '';
+  profile = null;
   loadPorts();
+  tick();
+}
+async function delRoute(path){
+  if(!confirm('مسیر ' + path + ' حذف شود؟')) return;
+  const d = await api('/api/route/remove', {path});
+  toast(d.message || d.error);
+  profile = null;
+  loadPorts();
+  tick();
+}
+async function changePort(){
+  const field = el('chg-field').value;
+  const port = el('chg-port').value.trim();
+  const d = await api('/api/port/change', {field, port});
+  toast(d.message || d.error);
+  loadPorts();
+}
+async function loadUsers(){
+  const d = await api('/api/users');
+  el('user-list').innerHTML = (d.users || []).map(u => `
+    <div class="list-item">
+      <b class="mono">${u}</b>
+      <div class="btns">
+        <button class="sm" onclick="userLink('${u}')">لینک</button>
+        <button class="sm sec" onclick="userJson('${u}')">JSON</button>
+        <button class="sm danger" onclick="delUser('${u}')">حذف</button>
+      </div>
+    </div>`).join('') || '<div class="muted">کاربری ثبت نشده است</div>';
+}
+async function addUser(){
+  const name = el('new-user').value.trim();
+  if(!name) return;
+  const d = await api('/api/users/add', {name});
+  if(d.link) showOut(d.link);
+  toast(d.error ? d.error : 'کاربر ساخته شد');
+  el('new-user').value = '';
   loadUsers();
-})();
+}
+async function delUser(name){
+  if(!confirm('کاربر ' + name + ' حذف شود؟')) return;
+  const d = await api('/api/users/remove', {name});
+  toast(d.message || d.error);
+  loadUsers();
+}
+async function userLink(name){
+  const d = await api('/api/users/link', {name});
+  showOut(d.link || d.error || '');
+}
+async function userJson(name){
+  const d = await api('/api/users/json', {name});
+  showOut(d.json || d.error || '');
+}
+
+el('export').onsubmit = e => {
+  e.preventDefault();
+  if(!profile) return;
+  const s = profile.stream, t = s.tlsSettings, h = s.xhttpSettings;
+  const extra = JSON.parse(JSON.stringify(h.extra));
+  const path = el('path').value;
+  extra.downloadSettings.xhttpSettings.path = path;
+  const q = new URLSearchParams({
+    encryption:'none', security:'tls', type:'xhttp', mode:h.mode,
+    sni:t.serverName, fp:t.fingerprint, alpn:t.alpn.join(','), path, extra:JSON.stringify(extra)
+  });
+  el('uri').value = 'vless://' + el('uuid').value + '@' + profile.upload + '?' + q + '#CP-Tunnel';
+  el('result').style.display = 'block';
+  toast('لینک تولید شد');
+};
+
+tick();
+setInterval(tick, 4000);
+loadPorts();
+loadUsers();
 </script>
+</body>
+</html>
 """
 
 
@@ -272,6 +454,15 @@ class DashProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         route = self.path.split("?")[0]
+        if route == "/":
+            body = DASHBOARD_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if route == "/iran-status":
             return self.send_json(get_iran_status())
         if route == "/api/xui-stats":
@@ -305,18 +496,6 @@ class DashProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(msg)
             return
-
-        if "text/html" in ctype:
-            html = raw.decode("utf-8", errors="replace")
-            html = re.sub(r'<a[^>]*t\.me/CyberPatcher[^>]*>.*?</a>', '', html, flags=re.IGNORECASE | re.DOTALL)
-            html = html.replace("@CyberPatcher", "").replace("CyberPatcher", "")
-            html = html.replace(
-                '<small>شمارنده‌ها از زمان شروع همین گره محاسبه می‌شوند.</small>',
-                '<small>شمارنده‌ها از زمان شروع همین گره محاسبه می‌شوند.</small>' + INJECT_HTML,
-                1,
-            )
-            html = html.replace("</html>", INJECT_JS + "</html>", 1)
-            raw = html.encode("utf-8")
 
         self.send_response(status)
         self.send_header("Content-Type", ctype)

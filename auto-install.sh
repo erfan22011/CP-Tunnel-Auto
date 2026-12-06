@@ -5,7 +5,7 @@ set -euo pipefail
 # Repository: https://github.com/erfan22011/CP-Tunnel-Auto
 
 REPO_SELF="erfan22011/CP-Tunnel-Auto"
-VERSION="v1.0.2"
+VERSION="v1.0.0"
 FINGERPRINT="3cc3ca28c9931e499ceb2d5f4a8166a7203e96d7d14431c8377823d57f3bfa10"
 RAW_BASE="https://raw.githubusercontent.com/$REPO_SELF/main"
 
